@@ -1,0 +1,569 @@
+"""core.py - shared building blocks (file 1 of 3).
+
+Settings, errors, input checking, rate limiting, the Firebase connection and
+the request guard. Nothing in here depends on FastAPI, so it is easy to test.
+Rule of thumb: the browser is never trusted. Every value is checked here.
+"""
+import json
+import logging
+import math
+import os
+import re
+import secrets
+import string
+import time
+import unicodedata
+
+log = logging.getLogger("gonetwork")
+
+# --------------------------------------------------------------------------- settings
+
+DATABASE_URL = os.environ.get(
+    "FIREBASE_DATABASE_URL",
+    "https://ai-atricle-hackathon-project-default-rtdb.asia-southeast1.firebasedatabase.app",
+)
+CHECK_REVOKED = os.environ.get("CHECK_REVOKED", "1") != "0"  # reject tokens of logged-out/disabled users
+MAX_BODY = 16 * 1024  # bytes; no request from our pages is ever bigger
+IP_LIMIT = (240, 60)  # per IP, per minute (best effort: memory is per serverless instance)
+
+# Same list as the category dropdown on post.html
+CATEGORIES = [
+    "Electronics", "Mobile Phones & Accessories", "Computers & Accessories",
+    "Cars & Car Accessories", "Bikes & Bike Accessories", "Home Appliances",
+    "Furniture", "Construction Materials", "Clothing", "Agriculture", "Other",
+]
+
+# action -> [(max requests, per how many seconds), ...] counted per user, ALL must pass
+LIMITS = {
+    "any": [(240, 60)],  # every call a user makes
+    "post": [(5, 600), (30, 86400)],
+    "delete": [(30, 3600)],
+    "interest": [(60, 60)],
+    "profile": [(20, 3600)],
+    "message": [(40, 60), (600, 86400)],
+    "pair": [(15, 60)],  # messages to one single person
+    "read": [(120, 60)],
+    "matches": [(30, 60)],
+    "edit": [(30, 3600)],
+    "report": [(10, 3600)],
+    "group": [(5, 3600), (20, 86400)],
+    "join": [(30, 3600)],
+}
+
+# --------------------------------------------------------------------------- errors
+
+
+class ApiError(Exception):
+    """An error shown to the user as one clear sentence."""
+
+    status = 400
+
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.message = message
+        if status is not None:
+            self.status = status
+
+
+class ValidationError(ApiError):
+    status = 400
+
+
+class Unauthorized(ApiError):
+    status = 401
+
+
+class Forbidden(ApiError):
+    status = 403
+
+
+class NotFound(ApiError):
+    status = 404
+
+
+class RateLimited(ApiError):
+    status = 429
+
+
+class ServiceUnavailable(ApiError):
+    status = 503
+
+
+# --------------------------------------------------------------------------- ids
+
+_ALPHABET = string.digits + string.ascii_lowercase
+
+
+def new_key():
+    """Time-ordered id (newer sorts later), safe as a Firebase key."""
+    ms = int(time.time() * 1000)
+    stamp = ""
+    while ms:
+        ms, r = divmod(ms, 36)
+        stamp = _ALPHABET[r] + stamp
+    return "-" + stamp + "".join(secrets.choice(_ALPHABET) for _ in range(8))
+
+
+def now_ms():
+    return int(time.time() * 1000)
+
+
+# --------------------------------------------------------------------------- validation
+
+_UID = re.compile(r"[A-Za-z0-9]{6,128}")
+_KEY = re.compile(r"[-_A-Za-z0-9]{1,64}")
+_PATH = re.compile(r"[-_A-Za-z0-9]+(/[-_A-Za-z0-9]+)*")
+_PHONE_CHARS = re.compile(r"[0-9+()\- ]+")
+_PRICE = re.compile(r"\d{1,12}(\.\d{1,2})?")
+# invisible characters that can fake or reorder text (zero-width space, BOM, bidi overrides)
+_INVISIBLE = dict.fromkeys(
+    [0x200B, 0x200E, 0x200F, 0x2060, 0xFEFF, *range(0x202A, 0x202F), *range(0x2066, 0x206A)]
+)
+
+
+def require_dict(data):
+    if not isinstance(data, dict):
+        raise ValidationError("Invalid request.")
+    return data
+
+
+def _clean(value, multiline):
+    value = unicodedata.normalize("NFC", value).translate(_INVISIBLE)
+    keep = {"\n", "\t"} if multiline else set()
+    # drop control, surrogate, private-use and unassigned characters
+    value = "".join(
+        c for c in value
+        if c in keep or unicodedata.category(c) not in ("Cc", "Cs", "Co", "Cn")
+    )
+    if multiline:
+        value = value.replace("\r", "")
+        value = re.sub(r"[ \t]+", " ", value)
+        value = re.sub(r" ?\n ?", "\n", value)
+        value = re.sub(r"\n{3,}", "\n\n", value)
+    else:
+        value = re.sub(r"\s+", " ", value)
+    return value.strip()
+
+
+def text(value, label, min_len=1, max_len=100, multiline=False, required=True):
+    if value is None:
+        value = ""
+    if not isinstance(value, str):
+        raise ValidationError(f"{label} must be text.")
+    if len(value) > max_len * 4 + 100:  # refuse huge input before doing any work on it
+        raise ValidationError(f"{label} must be at most {max_len} characters.")
+    value = _clean(value, multiline)
+    if not value:
+        if required:
+            raise ValidationError(f"{label} is required.")
+        return ""
+    if len(value) < min_len:
+        raise ValidationError(f"{label} must be at least {min_len} characters.")
+    if len(value) > max_len:
+        raise ValidationError(f"{label} must be at most {max_len} characters.")
+    return value
+
+
+def price(value, label="Target price"):
+    if isinstance(value, bool):
+        raise ValidationError(f"{label} must be a number.")
+    if isinstance(value, str):
+        value = value.replace(",", "").strip()
+        if not _PRICE.fullmatch(value):
+            raise ValidationError(f"{label} must be a number.")
+    elif not isinstance(value, (int, float)):
+        raise ValidationError(f"{label} must be a number.")
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValidationError(f"{label} must be a number.")
+    if not math.isfinite(number) or number <= 0:
+        raise ValidationError(f"{label} must be more than 0.")
+    if number > 100_000_000:
+        raise ValidationError(f"{label} is too large.")
+    return max(1, int(round(number)))
+
+
+def format_inr(amount):
+    s = str(int(amount))
+    if len(s) <= 3:
+        return "₹" + s
+    head, tail = s[:-3], s[-3:]
+    head = re.sub(r"(\d)(?=(\d\d)+$)", r"\1,", head)
+    return f"₹{head},{tail}"
+
+
+def phone(value, required=False):
+    value = text(value, "Phone number", max_len=20, required=required)
+    if not value:
+        return ""
+    if not _PHONE_CHARS.fullmatch(value):
+        raise ValidationError("Phone number can only have digits, spaces, + ( ) and -.")
+    if not 7 <= len(re.sub(r"\D", "", value)) <= 15:
+        raise ValidationError("Enter a valid phone number.")
+    return value
+
+
+def uid(value, label="User"):
+    if not isinstance(value, str) or not _UID.fullmatch(value):
+        raise ValidationError(f"{label} is not valid.")
+    return value
+
+
+def key(value, label="Post"):
+    if not isinstance(value, str) or not _KEY.fullmatch(value):
+        raise ValidationError(f"{label} is not valid.")
+    return value
+
+
+def validate_post(data):
+    data = require_dict(data)
+    category = text(data.get("category"), "Category", max_len=60)
+    if category not in CATEGORIES:
+        raise ValidationError("Choose a category from the list.")
+    return {
+        "category": category,
+        "product": text(data.get("product"), "Product name", min_len=2, max_len=80),
+        "location": text(data.get("location"), "Location", min_len=2, max_len=80),
+        "price": price(data.get("price")),
+        "details": text(data.get("details"), "Post details", min_len=10, max_len=1000, multiline=True),
+    }
+
+
+def validate_profile(data):
+    data = require_dict(data)
+    return {
+        "name": text(data.get("name"), "Name", min_len=2, max_len=60),
+        "phone": phone(data.get("phone")),
+        "business": text(data.get("business"), "Business name", max_len=80, required=False),
+        "location": text(data.get("location"), "Location", min_len=2, max_len=80, required=False),
+    }
+
+
+def whole(value, label, lo, hi):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != int(value):
+        raise ValidationError(f"{label} must be a whole number.")
+    if not lo <= value <= hi:
+        raise ValidationError(f"{label} must be between {lo} and {hi}.")
+    return int(value)
+
+
+def validate_group(data):
+    data = require_dict(data)
+    category = text(data.get("category"), "Category", max_len=60)
+    if category not in CATEGORIES:
+        raise ValidationError("Choose a category from the list.")
+    minimum = whole(data.get("minMembers", 2), "Minimum members", 2, 1000)
+    maximum = whole(data.get("maxMembers", 1000), "Maximum members", 2, 1000)
+    if minimum > maximum:
+        raise ValidationError("Minimum members can't be more than maximum members.")
+    return {
+        "category": category,
+        "product": text(data.get("product"), "Product name", min_len=2, max_len=80),
+        "location": text(data.get("location"), "Location", min_len=2, max_len=80),
+        "price": price(data.get("price")),
+        "details": text(data.get("details"), "Details", min_len=10, max_len=1000, multiline=True),
+        "min": minimum, "max": maximum,
+        "days": whole(data.get("deadlineDays", 14), "Deadline (days)", 1, 90),
+    }
+
+
+def validate_message(data):
+    data = require_dict(data)
+    out = {
+        "to": uid(data.get("to"), "Recipient"),
+        "text": text(data.get("text"), "Message", max_len=1000, multiline=True),
+        "post": None,
+    }
+    if data.get("post"):
+        out["post"] = key(data.get("post"))
+    return out
+
+
+# --------------------------------------------------------------------------- rate limits
+
+
+def hit(store, user_id, name, rules=None):
+    """Count one request in every window of `name`. Raises RateLimited when too fast.
+    Counters live in the database, so they work across serverless instances."""
+    now = int(time.time())
+    for limit, window in rules or LIMITS[name]:
+
+        def bump(current, window=window):
+            current = current if isinstance(current, dict) else {}
+            if now - int(current.get("start", 0) or 0) >= window:
+                current = {"start": now, "count": 0}
+            current["count"] = int(current.get("count", 0) or 0) + 1
+            return current
+
+        result = store.transaction(f"rateLimits/{user_id}/{name}/{window}", bump)
+        if not isinstance(result, dict):
+            raise ServiceUnavailable("Service is busy. Please try again in a moment.")
+        if result["count"] > limit:
+            wait = max(1, window - (now - result["start"]))
+            raise RateLimited(f"Too many requests. Please wait {wait} seconds and try again.")
+
+
+# --------------------------------------------------------------------------- Firebase
+
+_app = None
+
+
+def get_app():
+    """Connect to Firebase once. The secret key comes from environment variables only."""
+    global _app
+    if _app is not None:
+        return _app
+    try:
+        import firebase_admin
+        from firebase_admin import credentials
+
+        raw = os.environ.get("FIREBASE_SERVICE_ACCOUNT")
+        path = os.environ.get("FIREBASE_SERVICE_ACCOUNT_FILE")
+        if raw:
+            cred = credentials.Certificate(json.loads(raw))
+        elif path:
+            cred = credentials.Certificate(path)
+        else:
+            raise RuntimeError("FIREBASE_SERVICE_ACCOUNT is not set")
+        _app = firebase_admin.initialize_app(cred, {"databaseURL": DATABASE_URL})
+    except Exception:
+        log.exception("Firebase setup failed")  # details go to the server log, never to the user
+        raise ServiceUnavailable("The server is not set up correctly yet.")
+    return _app
+
+
+def safe_path(path):
+    """Defence in depth: only plain a-z 0-9 - _ segments ever reach the database."""
+    if not isinstance(path, str) or len(path) > 300 or not _PATH.fullmatch(path):
+        raise ValidationError("Invalid request.")
+    return path
+
+
+class FirebaseStore:
+    """The only door to the database. logic.py uses these methods, tests swap in a fake."""
+
+    def __init__(self):
+        get_app()
+
+    def _run(self, fn):
+        try:
+            return fn()
+        except ApiError:
+            raise
+        except Exception:
+            log.exception("Database error")
+            raise ServiceUnavailable("Service is busy. Please try again in a moment.")
+
+    def get(self, path):
+        from firebase_admin import db
+        return self._run(lambda: db.reference(safe_path(path)).get())
+
+    def set(self, path, value):
+        from firebase_admin import db
+        self._run(lambda: db.reference(safe_path(path)).set(value))
+
+    def update(self, updates):
+        """Several paths at once, all or nothing. A value of None deletes that path."""
+        from firebase_admin import db
+        for p in updates:
+            safe_path(p)
+        self._run(lambda: db.reference("/").update(updates))
+
+    def delete(self, path):
+        from firebase_admin import db
+        self._run(lambda: db.reference(safe_path(path)).delete())
+
+    def transaction(self, path, fn):
+        from firebase_admin import db
+        return self._run(lambda: db.reference(safe_path(path)).transaction(fn))
+
+    def recent(self, path, count):
+        from firebase_admin import db
+        return self._run(
+            lambda: db.reference(safe_path(path)).order_by_child("created").limit_to_last(count).get()
+        ) or {}
+
+
+_store = None
+
+
+def get_store():
+    global _store
+    if _store is None:
+        _store = FirebaseStore()
+    return _store
+
+
+# --------------------------------------------------------------------------- accounts
+
+
+def verify_token(header):
+    """Who is calling? Checks the Firebase login token from 'Authorization: Bearer <token>'."""
+    if not isinstance(header, str) or len(header) > 4096:
+        raise Unauthorized("Please log in first.")
+    parts = header.split(" ")
+    if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1]:
+        raise Unauthorized("Please log in first.")
+    get_app()
+    from firebase_admin import auth
+
+    try:
+        decoded = auth.verify_id_token(parts[1], check_revoked=CHECK_REVOKED)
+    except auth.RevokedIdTokenError:
+        raise Unauthorized("Your session ended. Please log in again.")
+    except auth.UserDisabledError:
+        raise Forbidden("This account has been disabled.")
+    except (auth.ExpiredIdTokenError, auth.InvalidIdTokenError, ValueError):
+        raise Unauthorized("Your login has expired. Please log in again.")
+    except auth.CertificateFetchError:
+        log.exception("Could not fetch Google certificates")
+        raise ServiceUnavailable("Service is busy. Please try again in a moment.")
+    except Exception:
+        log.exception("Token check failed")
+        raise Unauthorized("Your login has expired. Please log in again.")
+    user_id = decoded.get("uid")
+    if not isinstance(user_id, str) or not _UID.fullmatch(user_id):
+        raise Unauthorized("Your login has expired. Please log in again.")
+    return {
+        "uid": user_id,
+        "email": str(decoded.get("email") or "")[:200],
+        "name": str(decoded.get("name") or "")[:100],
+    }
+
+
+def lookup_user(user_id):
+    """Does this account exist (and is it enabled)? Returns its name/email, or None."""
+    get_app()
+    from firebase_admin import auth
+
+    try:
+        record = auth.get_user(uid(user_id))
+    except auth.UserNotFoundError:
+        return None
+    except ApiError:
+        raise
+    except Exception:
+        log.exception("User lookup failed")
+        raise ServiceUnavailable("Service is busy. Please try again in a moment.")
+    if record.disabled:
+        return None
+    return {"name": record.display_name or "", "email": record.email or ""}
+
+
+def set_display_name(user_id, name):
+    get_app()
+    from firebase_admin import auth
+
+    auth.update_user(uid(user_id), display_name=name)
+
+
+# --------------------------------------------------------------------------- request guard
+
+_API_HEADERS = [
+    (b"x-content-type-options", b"nosniff"),
+    (b"x-frame-options", b"DENY"),
+    (b"referrer-policy", b"no-referrer"),
+    (b"cache-control", b"no-store"),
+    (b"content-security-policy", b"default-src 'none'; frame-ancestors 'none'"),
+]
+_PAGE_HEADERS = [
+    (b"x-content-type-options", b"nosniff"),
+    (b"x-frame-options", b"DENY"),
+    (b"referrer-policy", b"strict-origin-when-cross-origin"),
+]
+
+
+class Guard:
+    """ASGI middleware that wraps the whole app. Before any route runs it:
+    limits body size, requires JSON, throttles per IP; after, it adds security
+    headers and turns any crash into a clean JSON 500 with a request id."""
+
+    def __init__(self, app):
+        self.app = app
+        self._ips = {}
+
+    def _ip_throttled(self, scope):
+        headers = dict(scope.get("headers") or [])
+        raw = headers.get(b"x-real-ip") or headers.get(b"x-forwarded-for", b"").split(b",")[0]
+        ip = raw.strip().decode("latin-1")[:64] or (scope.get("client") or ("?",))[0]
+        now, (limit, window) = time.time(), IP_LIMIT
+        if len(self._ips) > 5000:
+            self._ips = {k: v for k, v in self._ips.items() if now - v[0] < window}
+        start, count = self._ips.get(ip, (now, 0))
+        if now - start >= window:
+            start, count = now, 0
+        self._ips[ip] = (start, count + 1)
+        return count + 1 > limit
+
+    @staticmethod
+    async def _reply(send, status, detail, rid, api=True):
+        body = json.dumps({"detail": detail}).encode()
+        headers = [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())]
+        await send({"type": "http.response.start", "status": status, "headers": headers})
+        await send({"type": "http.response.body", "body": body})
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        rid = secrets.token_hex(6)
+        api = scope.get("path", "").startswith("/api/")
+        started = False
+
+        async def send_wrapped(message):
+            nonlocal started
+            if message["type"] == "http.response.start":
+                started = True
+                names = {n.lower() for n, _ in message.get("headers", [])}
+                extra = [(n, v) for n, v in (_API_HEADERS if api else _PAGE_HEADERS) if n not in names]
+                if api:
+                    extra.append((b"x-request-id", rid.encode()))
+                message = {**message, "headers": [*message.get("headers", []), *extra]}
+            await send(message)
+
+        try:
+            if api:
+                early = self._precheck(scope)
+                if early:
+                    await self._reply(send_wrapped, early[0], early[1], rid)
+                    return
+                receive = self._limited(receive)
+            await self.app(scope, receive, send_wrapped)
+        except Exception:
+            log.exception("Unhandled error (request %s)", rid)
+            if not started:
+                msg = f"Something went wrong on our side. Please try again. (ref {rid})"
+                await self._reply(send_wrapped, 500, msg, rid)
+
+    def _precheck(self, scope):
+        headers = dict(scope.get("headers") or [])
+        if self._ip_throttled(scope):
+            return 429, "Too many requests. Please slow down."
+        if scope["method"] == "POST":
+            ctype = headers.get(b"content-type", b"").split(b";")[0].strip().lower()
+            if ctype != b"application/json":
+                return 415, "Send JSON."
+            length = headers.get(b"content-length")
+            if length is not None:
+                if not length.isdigit():
+                    return 400, "Invalid request."
+                if int(length) > MAX_BODY:
+                    return 413, "Request is too large."
+        return None
+
+    @staticmethod
+    def _limited(receive):
+        """Stops reading when a body (e.g. chunked, or a lying content-length) passes MAX_BODY."""
+        total = 0
+
+        async def inner():
+            nonlocal total
+            message = await receive()
+            if message["type"] == "http.request":
+                total += len(message.get("body", b""))
+                if total > MAX_BODY:
+                    return {"type": "http.request", "body": b"", "more_body": False}
+            return message
+
+        return inner
