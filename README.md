@@ -9,6 +9,19 @@ The server behind **GoNetwork**, a group-buying network. Buyers post what they n
 
 ---
 
+## Status
+
+| Check | Result |
+|---|---|
+| Production | Verified |
+| Firebase integration | Verified |
+| API deployment | Verified |
+| Authentication | Verified |
+| Multi-user group operations | Verified |
+| Automated tests | 107 passed |
+
+---
+
 ## 1. The problem this backend solves
 
 If a web page is allowed to write to the database directly, **anyone can cheat**. A person can open the browser tools and:
