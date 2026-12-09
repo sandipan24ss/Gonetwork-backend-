@@ -374,7 +374,10 @@ def create_group(store, user, data):
         "targetPriceValue": clean["price"], "minMembers": clean["min"], "maxMembers": clean["max"],
         "memberCount": 1, "deadline": now + clean["days"] * 86_400_000, "created": now,
     }
-    store.update({f"groupBuys/{key}": group, f"groupMembers/{key}/{user['uid']}": now})
+    store.update({
+        f"groupBuys/{key}": group,
+        f"groupMembers/{key}/{user['uid']}": {"name": group["organizer"][:60], "joined": now},
+    })
     return {"id": key, **group}
 
 
@@ -385,11 +388,12 @@ def join_group(store, user, data):
     if group.get("status") != "open" or core.now_ms() > int(group.get("deadline") or 0):
         raise core.ApiError("This group buy is no longer open.", 409)
     me, member_path = user["uid"], f"groupMembers/{group_id}/{user['uid']}"
+    my_name = _display_name(store, user)[:60]
     state = {}
 
     def claim(current):  # atomic: the same person can't take two seats
         state["already"] = bool(current)
-        return current or core.now_ms()
+        return current or {"name": my_name, "joined": core.now_ms()}
 
     store.transaction(member_path, claim)
     if state["already"]:
@@ -440,3 +444,23 @@ def close_group(store, user, data):
         raise Forbidden("Only the organizer can close this group buy.")
     store.update({f"groupBuys/{group_id}/status": "closed", f"groupBuys/{group_id}/closed": core.now_ms()})
     return {"ok": True}
+
+
+def send_group_message(store, user, data):
+    """Chat inside a group buy. Only people who joined can send (and read, see database rules)."""
+    data = core.require_dict(data)
+    group_id = core.key(data.get("id"), "Group")
+    _begin(store, user, "gmessage")
+    body = core.text(data.get("text"), "Message", max_len=1000, multiline=True)
+    group = _group(store, group_id)
+    member = store.get(f"groupMembers/{group_id}/{user['uid']}")
+    if not member:
+        raise Forbidden("Join this group to chat with its members.")
+    if group.get("status") == "closed":
+        raise core.ApiError("This group buy is closed, so the chat is read-only.", 409)
+    name = member.get("name") if isinstance(member, dict) else ""
+    key, now = core.new_key(), core.now_ms()
+    store.set(f"groupChats/{group_id}/messages/{key}", {
+        "from": user["uid"], "name": str(name or _display_name(store, user))[:60],
+        "text": body, "created": now})
+    return {"id": key, "created": now}
