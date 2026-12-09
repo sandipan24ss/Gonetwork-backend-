@@ -64,6 +64,7 @@ ROUTES = {
     "/api/group-buys/join": logic.join_group,
     "/api/group-buys/leave": logic.leave_group,
     "/api/group-buys/close": logic.close_group,
+    "/api/group-buys/chat/send": logic.send_group_message,
 }
 for path, fn in ROUTES.items():
     app.add_api_route(path, _endpoint(fn), methods=["POST"])
