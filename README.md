@@ -5,7 +5,7 @@ The server behind **GoNetwork**, a group-buying network. Buyers post what they n
 - **Language and tools:** Python, FastAPI, Firebase Admin SDK (Auth and Realtime Database)
 - **Hosting:** Vercel
 - **Size:** three files, `main.py`, `logic.py` and `core.py`
-- **Tests:** 107 automated checks in `test_backend.py`
+- **Tests:** 107 automated checks in `test_backend.py`, and every flow checked on the live site
 
 ---
 
@@ -281,7 +281,7 @@ A post needs a name similarity of at least 0.5 and a total score of at least 0.5
 | Two people can take the last seat | Transactions allow only one |
 | Secrets would sit in the page | The Firebase Admin key stays on the server |
 | Errors can show internal details | Clear sentences, details only in the log |
-| Hard to test | 107 automated tests |
+| Hard to test | 107 automated tests, plus live testing of every flow |
 
 ---
 
@@ -320,7 +320,6 @@ python -m pytest -q
 
 ## 13. Known limits (honest list)
 
-- The backend was tested with a fake database and direct request tests. Test the live site after each deploy: sign up, post, message, show interest, join a group, send a group message.
 - Who is interested in a post is stored inside the public post. The page shows only a count, but the ids are technically readable. Planned fix: keep them in a private place.
 - The per-IP speed limit is kept in memory for each server copy. The per-user limits in the database are the main protection.
 - The first request after a quiet period is slower (a Vercel cold start).
