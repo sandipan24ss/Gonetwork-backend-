@@ -10,6 +10,9 @@ is additive, and the two rules that matter are:
 """
 
 import os
+import sys
+import time
+import types
 
 import pytest
 
@@ -839,6 +842,11 @@ def test_dashboard_counts_use_a_shallow_read_when_available():
 # --------------------------------------------------------------------------- performance work
 
 
+def _payload(uid="meUid123", exp_in=3600.0):
+    """A real verified payload always carries an exp; the cache refuses to remember one without."""
+    return {"uid": uid, "exp": int(time.time() + exp_in)}
+
+
 def test_token_verification_is_remembered_but_stays_revocable(monkeypatch):
     """The revoked/disabled lookup may be cached for TOKEN_TTL, but never the security decision."""
     monkeypatch.setattr(core, "TOKEN_TTL", 60)
@@ -847,10 +855,10 @@ def test_token_verification_is_remembered_but_stays_revocable(monkeypatch):
 
     def verify():
         calls.append(1)
-        return {"uid": "meUid123"}
+        return _payload()
 
-    assert core._cached_verification("token-a", verify) == {"uid": "meUid123"}
-    assert core._cached_verification("token-a", verify) == {"uid": "meUid123"}
+    assert core._cached_verification("token-a", verify)["uid"] == "meUid123"
+    assert core._cached_verification("token-a", verify)["uid"] == "meUid123"
     assert len(calls) == 1, "one Google lookup for a burst of actions, not one per request"
 
     # a different token is checked on its own
@@ -863,10 +871,94 @@ def test_token_verification_is_remembered_but_stays_revocable(monkeypatch):
     core._TOKEN_CACHE.clear()
     core._cached_verification("token-c", verify)
     before = len(calls)
-    assert 0 == 0
     time_machine[0] += 61  # past the TTL
     core._cached_verification("token-c", verify)
     assert len(calls) == before + 1, "a revocation is noticed within TOKEN_TTL seconds"
+
+
+def test_a_cached_verdict_never_outlives_the_token(monkeypatch):
+    """A token that expires in 5 s is remembered for 5 s, not for the 60 s TTL."""
+    monkeypatch.setattr(core, "TOKEN_TTL", 60)
+    core._TOKEN_CACHE.clear()
+    now = [1000.0]
+    monkeypatch.setattr(core.time, "time", lambda: now[0])
+    calls = []
+
+    def verify():
+        calls.append(1)
+        return {"uid": "meUid123", "exp": 1005}  # expires in five seconds
+
+    core._cached_verification("token-short", verify)
+    now[0] = 1004.0
+    core._cached_verification("token-short", verify)
+    assert len(calls) == 1
+    now[0] = 1006.0  # the token itself has expired, even though the TTL has not
+    core._cached_verification("token-short", verify)
+    assert len(calls) == 2, "an expired token is verified again, never served from the cache"
+
+
+def test_an_already_expired_payload_is_not_remembered(monkeypatch):
+    monkeypatch.setattr(core, "TOKEN_TTL", 60)
+    core._TOKEN_CACHE.clear()
+    calls = []
+    for _ in range(2):
+        core._cached_verification("token-old", lambda: calls.append(1) or {"uid": "x", "exp": 1})
+    assert len(calls) == 2
+    assert core._TOKEN_CACHE == {}
+
+
+def test_the_token_itself_is_not_kept_in_the_cache(monkeypatch):
+    monkeypatch.setattr(core, "TOKEN_TTL", 60)
+    core._TOKEN_CACHE.clear()
+    secret = "eyJhbGciOiJSUzI1NiJ9.super-secret-token-value.sig"
+    core._cached_verification(secret, _payload)
+    assert secret not in str(core._TOKEN_CACHE), "only a digest is stored"
+
+
+def test_forget_user_drops_every_verdict_for_one_account(monkeypatch):
+    monkeypatch.setattr(core, "TOKEN_TTL", 60)
+    core._TOKEN_CACHE.clear()
+    core._cached_verification("token-1", lambda: _payload("meUid123"))
+    core._cached_verification("token-2", lambda: _payload("meUid123"))
+    core._cached_verification("token-3", lambda: _payload("otherUid456"))
+
+    core.forget_user("meUid123")  # e.g. an admin disabled the account or changed its claim
+
+    assert len(core._TOKEN_CACHE) == 1, "the other account is untouched"
+    calls = []
+    core._cached_verification("token-1", lambda: calls.append(1) or _payload("meUid123"))
+    assert len(calls) == 1, "the next request goes back to Google"
+
+
+def test_a_rejected_token_is_never_cached(monkeypatch):
+    monkeypatch.setattr(core, "TOKEN_TTL", 60)
+    core._TOKEN_CACHE.clear()
+    calls = []
+
+    def bad():
+        calls.append(1)
+        raise ValueError("bad token")
+
+    for _ in range(3):
+        with pytest.raises(ValueError):
+            core._cached_verification("token-bad", bad)
+    assert len(calls) == 3
+    assert core._TOKEN_CACHE == {}
+
+
+def test_the_cache_is_bounded_and_drops_expired_entries_first(monkeypatch):
+    monkeypatch.setattr(core, "TOKEN_TTL", 60)
+    monkeypatch.setattr(core, "_TOKEN_CACHE_MAX", 5)
+    core._TOKEN_CACHE.clear()
+    now = [1000.0]
+    monkeypatch.setattr(core.time, "time", lambda: now[0])
+    for i in range(5):
+        core._cached_verification(f"token-{i}", lambda: {"uid": f"u{i}", "exp": 5000})
+    assert len(core._TOKEN_CACHE) == 5
+
+    now[0] = 2000.0  # the first five are all past 60 s: the prune clears the room for a new one
+    core._cached_verification("token-new", lambda: {"uid": "unew", "exp": 9000})
+    assert len(core._TOKEN_CACHE) == 1
 
 
 def test_token_cache_can_be_switched_off(monkeypatch):
@@ -877,8 +969,7 @@ def test_token_cache_can_be_switched_off(monkeypatch):
     assert len(calls) == 3, "TOKEN_CACHE_SECONDS=0 restores a lookup on every request"
 
 
-def test_rate_limits_still_stop_spam_with_the_batched_path(monkeypatch):
-    assert core.BATCH_RATE_LIMIT is True, "the fast path is the default"
+def test_rate_limits_still_stop_spam(monkeypatch):
     store = MemoryStore()
     core.hit(store, "meUid123", "post")
     core.hit(store, "meUid123", "post")
@@ -889,14 +980,20 @@ def test_rate_limits_still_stop_spam_with_the_batched_path(monkeypatch):
     assert store.get("rateLimits/meUid123/post/600")["count"] >= 2
 
 
-def test_rate_limit_batched_path_uses_one_write(monkeypatch):
+def test_every_rate_limit_window_is_counted_with_its_own_transaction(monkeypatch):
+    """Each window is a separate counter, so each one gets its own atomic increment."""
     store = MemoryStore()
-    writes = []
-    original = store.update
-    monkeypatch.setattr(store, "update", lambda ups: (writes.append(ups), original(ups))[1])
+    bumped = []
+    original = store.transaction
+    monkeypatch.setattr(
+        store, "transaction", lambda path, fn: (bumped.append(path), original(path, fn))[1]
+    )
     core.hit(store, "otherUid456", "message")  # two windows for this action
-    assert len(writes) == 1, "both windows are written in one multi-path update"
-    assert len(writes[0]) == len(core.LIMITS["message"])
+    assert bumped == [
+        f"rateLimits/otherUid456/message/{window}" for _, window in core.LIMITS["message"]
+    ]
+    for _, window in core.LIMITS["message"]:
+        assert store.get(f"rateLimits/otherUid456/message/{window}")["count"] == 1
 
 
 def test_create_post_reads_the_profile_once():
@@ -937,3 +1034,105 @@ def test_no_other_response_is_silently_cacheable(monkeypatch):
         route.path for route in main.app.routes if getattr(route, "path", "").startswith("/api/")
     ]
     assert "/api/health" in cached
+
+
+# ---------- rate limiting must be atomic, not read-then-write ----------
+
+
+class RacingStore(MemoryStore):
+    """Another instance writes the same counter just before our transaction commits.
+
+    A read-then-write loses one increment here (the classic lost update). A transaction re-runs
+    `bump` on the fresh value, so nothing is lost and nobody gets a free slot.
+    """
+
+    def __init__(self, data=None, competitors=1):
+        super().__init__(data)
+        self.competitors = competitors
+
+    def transaction(self, path, fn):
+        for _ in range(self.competitors):
+            current = dict(self.get(path) or {})
+            current.setdefault("start", int(core.time.time()) if hasattr(core, "time") else 0)
+            current["count"] = int(current.get("count", 0) or 0) + 1
+            self.set(path, current)  # a different instance got there first
+        return super().transaction(path, fn)
+
+
+def test_a_concurrent_increment_is_not_lost():
+    store = RacingStore()
+    core.hit(store, "meUid123", "interest")  # one window
+    assert store.get("rateLimits/meUid123/interest/60")["count"] == 2
+
+
+def test_a_concurrent_request_still_gets_a_slot_only_if_one_is_left():
+    # five other instances just counted the same window in a 5-per-minute rule
+    store = RacingStore(competitors=5)
+    with pytest.raises(RateLimited):
+        core.hit(store, "meUid123", "any", rules=[(5, 60)])
+    assert store.get("rateLimits/meUid123/any/60")["count"] == 6
+
+
+def test_parallel_requests_cannot_exceed_the_limit():
+    """Twelve requests for the same person, at the same moment, against a 5-per-minute rule."""
+    import threading
+
+    store = MemoryStore()
+    passed, refused = [], []
+    started = threading.Barrier(12)
+
+    def fire():
+        started.wait()
+        try:
+            core.hit(store, "meUid123", "any", rules=[(5, 60)])
+            passed.append(1)
+        except RateLimited:
+            refused.append(1)
+
+    threads = [threading.Thread(target=fire) for _ in range(12)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert len(passed) == 5, "exactly the allowance gets through"
+    assert len(refused) == 7, "everything else is refused"
+
+
+def _fake_firebase_auth(monkeypatch):
+    """A stand-in for firebase_admin.auth, so these tests need no Firebase and no network."""
+    module = types.ModuleType("firebase_admin")
+    auth = types.ModuleType("firebase_admin.auth")
+    auth.set_custom_user_claims = lambda *a, **k: None
+    auth.update_user = lambda *a, **k: None
+    auth.revoke_refresh_tokens = lambda *a, **k: None
+    module.auth = auth
+    monkeypatch.setitem(sys.modules, "firebase_admin", module)
+    monkeypatch.setitem(sys.modules, "firebase_admin.auth", auth)
+    return auth
+
+
+def test_demoting_an_admin_takes_effect_on_the_next_request(monkeypatch):
+    """A cached admin verdict must not survive a claim change made through this backend."""
+    monkeypatch.setattr(core, "TOKEN_TTL", 60)
+    core._TOKEN_CACHE.clear()
+    monkeypatch.setattr(core, "_app", object())  # already connected
+    auth = _fake_firebase_auth(monkeypatch)
+    monkeypatch.setattr(auth, "set_custom_user_claims", lambda uid_, claims: None)
+    core._cached_verification("admin-token", lambda: {"uid": "adminUid999", "exp": 9999999999})
+    assert len(core._TOKEN_CACHE) == 1
+
+    core.set_admin_claim("adminUid999", False)
+    assert core._TOKEN_CACHE == {}, "the old verdict is gone, so the next call re-checks the claim"
+
+
+def test_disabling_an_account_drops_its_cached_verdict(monkeypatch):
+    monkeypatch.setattr(core, "TOKEN_TTL", 60)
+    core._TOKEN_CACHE.clear()
+    monkeypatch.setattr(core, "_app", object())
+    auth = _fake_firebase_auth(monkeypatch)
+    monkeypatch.setattr(auth, "update_user", lambda *a, **k: None)
+    monkeypatch.setattr(auth, "revoke_refresh_tokens", lambda *a, **k: None)
+    core._cached_verification("bad-actor", lambda: {"uid": "plainUid777", "exp": 9999999999})
+    core.disable_account("plainUid777")
+    assert core._TOKEN_CACHE == {}

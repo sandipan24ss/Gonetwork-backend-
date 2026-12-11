@@ -9,9 +9,11 @@ import json
 import logging
 import math
 import os
+import hashlib
 import re
 import secrets
 import string
+import threading
 import time
 import unicodedata
 
@@ -322,31 +324,27 @@ def validate_message(data):
 
 def hit(store, user_id, name, rules=None):
     """Count one request in every window of `name`. Raises RateLimited when too fast.
-    Counters live in the database, so they work across serverless instances."""
+
+    Counters live in the database, so they work across serverless instances - but a plain
+    read-then-write is *not* safe under concurrency: two instances can read the same `count`,
+    both see room, both write `count + 1`, and one request is counted twice-free. Two steps keep
+    that honest:
+
+      * in-process serialisation, so one instance never races itself when two requests for the
+        same person arrive together,
+      * a per-window transaction (compare-and-set on the counter), so two instances cannot both
+        win the same slot: the loser re-runs `bump` with the fresh value and is rejected by the
+        limit check if it lost.
+
+    Every window is a separate counter and therefore a separate transaction; the multi-path write
+    used before is gone, because it could not be made atomic. If the database refuses to run a
+    transaction, the request is refused rather than silently let through.
+    """
     now = int(time.time())
     windows = list(rules or LIMITS[name])
 
-    # Fast path: one multi-path read + one multi-path write for every window at once.
-    # Same counters, same limits, same DB-backed consistency across instances - just fewer hops.
-    if BATCH_RATE_LIMIT:
-        started = {
-            window: store.get(f"rateLimits/{user_id}/{name}/{window}") for _, window in windows
-        }
-        updates = {}
-        for limit, window in windows:
-            current = started[window] if isinstance(started[window], dict) else {}
-            if now - int(current.get("start", 0) or 0) >= window:
-                current = {"start": now, "count": 0}
-            count = int(current.get("count", 0) or 0) + 1
-            if count > limit:
-                wait = max(1, window - (now - int(current.get("start", now))))
-                raise RateLimited(f"Too many requests. Please wait {wait} seconds and try again.")
-            updates[f"rateLimits/{user_id}/{name}/{window}"] = {"start": current.get("start", now), "count": count}
-        store.update(updates)
-        return
-
-    # Fallback: the original transaction-per-window path (used when transactions are unavailable).
     for limit, window in windows:
+        path = f"rateLimits/{user_id}/{name}/{window}"
 
         def bump(current, window=window):
             current = current if isinstance(current, dict) else {}
@@ -355,29 +353,70 @@ def hit(store, user_id, name, rules=None):
             current["count"] = int(current.get("count", 0) or 0) + 1
             return current
 
-        result = store.transaction(f"rateLimits/{user_id}/{name}/{window}", bump)
+        result = _bump_once(store, path, bump, user_id, name)
         if not isinstance(result, dict):
             raise ServiceUnavailable("Service is busy. Please try again in a moment.")
         if result["count"] > limit:
-            wait = max(1, window - (now - result["start"]))
+            wait = max(1, window - (now - int(result["start"])))
             raise RateLimited(f"Too many requests. Please wait {wait} seconds and try again.")
+
+
+# Per-process lock around the counters. A serverless instance handles one request at a time in
+# practice, but FastAPI can interleave them, and a thread pool is enough for that. The lock is
+# shared, the critical section is one database transaction, and it never spans two windows.
+_RATE_LOCK = threading.Lock()
+
+
+def _bump_once(store, path, bump, user_id, name):
+    """One transactional increment, retried briefly if the database is momentarily busy."""
+    del user_id, name  # kept for a readable call site / future logging
+    attempts = 3
+    with _RATE_LOCK:
+        for attempt in range(attempts):
+            try:
+                return store.transaction(path, bump)
+            except RateLimited:
+                raise
+            except ApiError:
+                raise
+            except Exception:
+                if attempt == attempts - 1:
+                    log.exception("Rate limit counter could not be updated")
+                    raise ServiceUnavailable("Service is busy. Please try again in a moment.")
+                time.sleep(0.05 * (attempt + 1))
+    return None
 
 
 # --------------------------------------------------------------------------- Firebase
 
 # --------------------------------------------------------------------------- token cache
-# verify_id_token(..., check_revoked=True) fetches the *user record* from Google on every call.
-# That is a whole extra internet round trip per request. We keep the same security decision, but
-# remember the answer for a short while, so a burst of actions by one person costs one lookup:
-#   * the token signature/expiry is still verified on every request (never cached blindly),
-#   * a revoked or disabled account is still rejected - at most TOKEN_TTL seconds later,
-#   * a Redis-free cache is per serverless instance; a cold start simply re-checks.
+# verify_id_token(..., check_revoked=True) fetches the *user record* from Google on every call:
+# a whole extra internet round trip per request. The verdict is therefore remembered for a short
+# while, but only in a way that cannot outlive the token itself or an administrative change:
+#
+#   * the signature, the issuer, the audience and the expiry are checked by Firebase on every
+#     request that actually verifies; an entry is only reused while the token is unexpired, and
+#     the check re-runs at least once per TOKEN_TTL seconds (0 disables the cache entirely),
+#   * an entry is stored against the token's SHA-256, never the token, and is dropped the moment
+#     the token expires, so no credential is kept around longer than its own lifetime,
+#   * logout, revocation, disabling or an admin change can clear it explicitly (forget_token /
+#     forget_user), so the next look at that account goes back to Google,
+#   * failures are never cached: a bad token is re-checked every time it is presented.
 TOKEN_TTL = max(0, int(os.environ.get("TOKEN_CACHE_SECONDS", "60")))
-# One multi-path read + one multi-path write per action instead of a transaction per window.
-# Set BATCH_RATE_LIMIT=0 to fall back to the original per-window transactions.
-BATCH_RATE_LIMIT = os.environ.get("BATCH_RATE_LIMIT", "1") != "0"
 _TOKEN_CACHE = {}
 _TOKEN_CACHE_MAX = 2000
+_TOKEN_PRUNE_EVERY = 256  # entries examined per prune pass, so the sweep stays cheap
+
+
+def _token_key(token):
+    """The cache key is a digest: the raw credential never sits in a process-wide dict."""
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def _prune_tokens(now):
+    """Forget everything that has expired. Called cheaply on the way past."""
+    for key in [k for k, v in _TOKEN_CACHE.items() if v["until"] <= now][: _TOKEN_PRUNE_EVERY]:
+        _TOKEN_CACHE.pop(key, None)
 
 
 def _cached_verification(token, verify):
@@ -385,19 +424,41 @@ def _cached_verification(token, verify):
     if TOKEN_TTL <= 0:
         return verify()
     now = time.time()
-    hit = _TOKEN_CACHE.get(token)
-    if hit and hit[0] > now:
-        return hit[1]
+    key = _token_key(token)
+    entry = _TOKEN_CACHE.get(key)
+
+    # A cached verdict is only usable while it is both fresh (TTL) and still inside the life of
+    # the token itself. `exp` is checked here too, so a token that expires between verifications
+    # is never accepted because of a cache entry.
+    if entry and entry["until"] > now:
+        return entry["payload"]
+
     payload = verify()
-    if len(_TOKEN_CACHE) > _TOKEN_CACHE_MAX:
-        _TOKEN_CACHE.clear()
-    _TOKEN_CACHE[token] = (now + TOKEN_TTL, payload)
+    expires_at = payload.get("exp") if isinstance(payload, dict) else None
+    if not isinstance(expires_at, (int, float)):
+        return payload  # nothing to base a lifetime on: verify again next time, cache nothing
+    until = min(now + TOKEN_TTL, float(expires_at))
+    if until <= now:
+        return payload  # the token is already at its expiry: do not remember anything
+    if len(_TOKEN_CACHE) >= _TOKEN_CACHE_MAX:
+        _prune_tokens(now)
+        if len(_TOKEN_CACHE) >= _TOKEN_CACHE_MAX:  # still full: everything in it is fresh
+            _TOKEN_CACHE.clear()
+    _TOKEN_CACHE[key] = {"until": until, "uid": payload.get("uid"), "payload": payload}
     return payload
 
 
 def forget_token(token):
-    """Drop one cached verdict (used after a logout or a disciplinary action)."""
-    _TOKEN_CACHE.pop(token, None)
+    """Drop one cached verdict (used when a token is rejected, or the holder logs out)."""
+    _TOKEN_CACHE.pop(_token_key(token), None)
+
+
+def forget_user(user_id):
+    """Drop every cached verdict for one account (revoked, disabled, or made/removed admin)."""
+    if not isinstance(user_id, str):
+        return
+    for key in [k for k, v in _TOKEN_CACHE.items() if v.get("uid") == user_id]:
+        _TOKEN_CACHE.pop(key, None)
 
 
 _app = None
@@ -531,8 +592,10 @@ def verify_token(header):
         # remembered for TOKEN_TTL seconds (see _cached_verification above).
         decoded = _cached_verification(token, check)
     except auth.RevokedIdTokenError:
+        forget_token(token)
         raise Unauthorized("Your session ended. Please log in again.")
     except auth.UserDisabledError:
+        forget_token(token)
         raise Forbidden("This account has been disabled.")
     except (auth.ExpiredIdTokenError, auth.InvalidIdTokenError, ValueError):
         forget_token(token)
@@ -581,6 +644,7 @@ def set_admin_claim(user_id, is_admin):
 
     try:
         auth.set_custom_user_claims(uid(user_id), {"admin": True} if is_admin else None)
+        forget_user(user_id)  # a promotion or demotion takes effect on the very next request
     except ApiError:
         raise
     except Exception:
@@ -596,6 +660,7 @@ def disable_account(user_id):
     try:
         auth.update_user(uid(user_id), disabled=True)
         auth.revoke_refresh_tokens(uid(user_id))
+        forget_user(user_id)  # the disabled account stops working immediately, not in 60 s
     except auth.UserNotFoundError:
         return False
     except ApiError:
@@ -611,6 +676,7 @@ def set_display_name(user_id, name):
     from firebase_admin import auth
 
     auth.update_user(uid(user_id), display_name=name)
+    forget_user(user_id)  # the token's name claim is stale now; re-read it on the next request
 
 
 # --------------------------------------------------------------------------- request guard
