@@ -339,3 +339,120 @@ python -m pytest -q
 - **IP rate limiting:** The per-IP limit is best-effort and maintained in memory per server instance. Database-backed per-user limits provide the primary protection.
 - **Cold starts:** The first request after an idle period may take longer due to Vercel cold starts.
 - **Dealer registration:** Dedicated dealer registration routes are not implemented yet.
+
+---
+
+## 14. Added: dealers, product images and the admin dashboard
+
+Everything above still describes the system exactly as it was. This section covers what was
+**added on top** of it. No existing route, database path or rule changed, and the original
+101 automated checks still pass untouched.
+
+### 14.1 The four moving parts
+
+| Part | Where | What it does |
+|---|---|---|
+| Dealer applications | `dealer.py` + `/api/dealer/...` | A user applies with business details and a proof link. State is `pending` → `approved` or `rejected`, plus `withdrawn`. |
+| Images | `dealer.py` + `/api/images/...` | The browser posts the picture **to this API**; the server checks it and forwards it to ImgBB with a key that never leaves the server. Only pictures that user uploaded can be attached to their posts. |
+| Admin dashboard | `dealer.py` + `/api/admin/...` | Counts, applications, approve/reject, reported content, post removal, account disabling. Every route requires the admin custom claim. |
+| Verified badge | `logic.create_post` | `type` and `verified` on a post come from the dealer row in the database, never from the request body. |
+
+### 14.2 Why the admin login is two steps
+
+1. The admin logs in with a normal Firebase account.
+2. They send `ADMIN_EMAIL` + `ADMIN_PASSWORD` to `/api/admin/login`. Only a real match, on the
+   admin's own account, makes the server call `set_custom_user_claims(uid, {"admin": true})`.
+
+From then on every admin route is authorised by **Firebase itself** through the claim on the
+verified token - the page never decides anything. `/api/admin/logout` removes the claim again.
+The password is compared with `hmac.compare_digest`, the same answer is returned whether the
+email or the password was wrong, and both attempts and refusals are written to `adminAudit/`.
+
+### 14.3 How a picture is uploaded (through this backend)
+
+The browser never talks to ImgBB. One route does the whole job:
+
+1. `POST /api/images/upload` with the **raw picture bytes** and `Content-Type: image/*`.
+2. The **Guard** allows this one path a 6 MB body (every other route stays JSON-only, 16 KB),
+   and still counts the request against the per-IP limit.
+3. `verify_token` proves who is calling; `core.hit(..., "upload")` throttles 30/hour, 120/day.
+4. `dealer.sniff_image()` decides the real type from the bytes (JPEG/PNG/GIF/WebP magic numbers),
+   **not** from the header, and refuses anything else.
+5. `dealer._post_to_imgbb()` forwards the picture over HTTPS with `IMGBB_API_KEY`, with a 15 second
+   timeout. HTTP errors, timeouts and odd answers all become one clear sentence.
+6. The returned link must be on `i.ibb.co` / `ibb.co`; it is stored in `uploads/{uid}` and returned
+   as `{"url": ...}`.
+
+`create_post` / `edit_post` accept a picture only if it is in that user's `uploads/` list, so a link
+from anywhere else, another user's link, or an `http://` link is refused. `POST /api/images/rules`
+tells the picker the size/type/count limits — no endpoint, no key.
+
+### 14.4 New database paths (nothing existing moved)
+
+| Path | What | Who can read it |
+|---|---|---|
+| `dealers/{uid}` | application + `status`, `verified`, `proof`, `note` | the user (own row) and the backend |
+| `uploads/{uid}/{hash}` | image links this user uploaded | the backend |
+| `adminAudit/{id}` | admin logins, dealer decisions | the backend |
+| `adminLog/{id}` | account disabling | the backend |
+| `moderationLog/{id}` | posts removed by an admin | the backend |
+| `posts/{id}/images` | up to 6 picture links (optional) | everyone (same as the post) |
+| `posts/{id}/verified` | `true` only for approved dealers | everyone |
+| `users/{uid}/role` | `buyer` or `dealer` (display only) | the user and the backend |
+
+The rules file needs the same read-only stance as before: browsers read, only this backend writes.
+`dealers/`, `uploads/`, `adminAudit/` and `adminLog/` should be unreadable to other users
+(`.read: "$uid === auth.uid"`, or `false`).
+
+### 14.5 New environment variables
+
+| Name | Meaning |
+|---|---|
+| `IMGBB_API_KEY` | ImgBB upload key, used only by the server. Without it `/api/images/upload` and `/api/images/rules` report that uploads are not set up. |
+| `ADMIN_EMAIL` | The one address allowed to unlock the dashboard. |
+| `ADMIN_PASSWORD` | Checked on the server on every unlock. Never stored, logged or returned. |
+
+Set them in Vercel (Settings → Environment Variables), never in the repository. If `ADMIN_EMAIL`
+or `ADMIN_PASSWORD` is missing, `/api/admin/login` answers **503 "The admin login is not set up
+yet."** - it never falls back to a default password.
+
+### 14.6 New limits
+
+| Action | Rate limit per user |
+|---|---|
+| Apply as a dealer | 3 per hour, 6 per day |
+| Picture upload | 30 per hour, 120 per day |
+| Everything else | unchanged |
+
+Product pictures: 6 per post, 5 MB each, JPG/PNG/WebP/GIF only.
+
+### 14.7 What the added tests cover
+
+`test_features.py` adds **55 checks** to the original 101:
+
+* a browser cannot forge the dealer type, the badge or the admin claim
+* pending / rejected / withdrawn dealers are blocked with the right sentence
+* an image link you did not upload is refused, and a refused post writes nothing
+* admin login: wrong password, wrong account, unconfigured server, and success that sets the claim
+* every admin route refuses a normal user
+* approve sets `verified` everywhere; reject records the note and clears it
+* post removal and account disabling are logged
+* no new route returns `ADMIN_PASSWORD`, `ADMIN_EMAIL` or the image key
+* the upload route works **end to end through the real FastAPI app**: a real picture is accepted,
+  a fake one is refused with 400, JSON on that path gets 415, an oversized JSON body still gets 413,
+  and the key appears in no response
+* an upload without a login gets 401
+* all 11 admin routes answer 403 for a normal user **before** their handler runs
+* dashboard reads stay bounded (no whole-table download)
+
+---
+
+## 15. Setup for the added features (3 minutes)
+
+1. **ImgBB** - create a free account, copy the API key from <https://api.imgbb.com/>, add it as
+   `IMGBB_API_KEY` in Vercel.
+2. **Admin account** - create the admin's Firebase account (any address you control), add
+   `ADMIN_EMAIL` and `ADMIN_PASSWORD` in Vercel. Open `/admin.html`, sign in with that account,
+   then enter the admin password once.
+3. **Rules** - keep every `.write` false. Make `dealers/{uid}` readable only by that user.
+4. Redeploy, then check `GET /api/health` still answers `{"status":"ok"}`.

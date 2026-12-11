@@ -11,7 +11,7 @@ Run locally:  uvicorn main:app --reload
 """
 import os
 
-from fastapi import Body, Depends, FastAPI, Header
+from fastapi import Body, Depends, FastAPI, Header, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -19,6 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as HTTPError
 
 import core
+import dealer
 import logic
 
 # No docs/openapi pages: they would show attackers every route.
@@ -49,6 +50,17 @@ def _endpoint(fn):
     return endpoint
 
 
+def _admin_endpoint(fn):
+    """Every admin route goes through here, so the claim is checked once, before any handler
+    code runs. A new admin route cannot forget the check: it simply would not be admin-only."""
+
+    def endpoint(data: dict = Body(...), user: dict = Depends(auth_user)):
+        dealer.require_admin(user)
+        return fn(core.get_store(), user, data)
+
+    return endpoint
+
+
 ROUTES = {
     "/api/post/create": logic.create_post,
     "/api/home/delete-post": logic.delete_post,
@@ -65,14 +77,55 @@ ROUTES = {
     "/api/group-buys/leave": logic.leave_group,
     "/api/group-buys/close": logic.close_group,
     "/api/group-buys/chat/send": logic.send_group_message,
+    # ---- added: dealer system, images, admin dashboard (new routes only, nothing renamed) ----
+    "/api/dealer/apply": dealer.apply_dealer,
+    "/api/dealer/withdraw": dealer.withdraw_application,
+    "/api/dealer/me": dealer.my_dealer,
+    "/api/images/rules": dealer.image_upload_rules,
+    "/api/images/confirm": dealer.confirm_upload,
+    "/api/post/images": dealer.attach_images,
+    "/api/admin/login": dealer.admin_login,
+    "/api/admin/logout": dealer.admin_logout,
+    "/api/admin/stats": dealer.admin_stats,
+    "/api/admin/applications": dealer.admin_applications,
+    "/api/admin/dealer": dealer.admin_decide_dealer,
+    "/api/admin/posts": dealer.admin_posts,
+    "/api/admin/delete-post": dealer.admin_delete_post,
+    "/api/admin/users": dealer.admin_users,
+    "/api/admin/delete-user": dealer.admin_delete_user,
+    "/api/admin/reports": dealer.admin_reports,
+    "/api/admin/close-report": dealer.admin_close_report,
 }
 for path, fn in ROUTES.items():
-    app.add_api_route(path, _endpoint(fn), methods=["POST"])
+    endpoint = _admin_endpoint(fn) if path.startswith("/api/admin/") else _endpoint(fn)
+    app.add_api_route(path, endpoint, methods=["POST"])
+
+
+# Pictures are the one route that takes a file instead of JSON, because they are proxied
+# through this API (the ImgBB key never leaves the server). Everything below still applies:
+# the Guard caps the body, the login is checked first, and the bytes are sniffed in dealer.py.
+
+
+async def auth_user_file(authorization: str = Header(default=None)):
+    return core.verify_token(authorization)
+
+
+@app.post("/api/images/upload")
+async def image_upload(request: Request, user: dict = Depends(auth_user_file)):
+    """The picture arrives as raw bytes (Content-Type: image/*), not as JSON or multipart."""
+    body = await request.body()
+    return dealer.image_upload(core.get_store(), user, body)
 
 
 @app.get("/api/health")
 def health():
-    return {"status": "ok"}
+    # The health check is a read-only status line with no user data, so it may be cached at the
+    # edge for a few seconds. That absorbs polling and, because the shared cache keeps hitting
+    # the function, it also keeps the instance warm for the first real action after an idle gap.
+    return JSONResponse(
+        {"status": "ok"},
+        headers={"Cache-Control": "public, max-age=0, s-maxage=30, stale-while-revalidate=60"},
+    )
 
 
 # ---- every error becomes clean JSON: {"detail": "one clear sentence"} ----

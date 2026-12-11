@@ -16,6 +16,7 @@ import statistics
 from collections import Counter
 
 import core
+import dealer
 from core import Forbidden, NotFound, ValidationError
 
 
@@ -25,8 +26,11 @@ def _begin(store, user, action):
     core.hit(store, user["uid"], action)
 
 
-def _display_name(store, user):
-    profile = store.get(f"users/{user['uid']}")
+def _display_name(store, user, profile=None):
+    """The name to stamp on a post or chat. `profile` saves a database read when the caller
+    has already loaded users/{uid} for the same request."""
+    if not isinstance(profile, dict):
+        profile = store.get(f"users/{user['uid']}") if profile is None else {}
     profile = profile if isinstance(profile, dict) else {}
     email = user.get("email") or ""
     return str(profile.get("name") or user.get("name") or (email.split("@")[0] if email else "GoNetwork user"))
@@ -43,14 +47,23 @@ def _get_post(store, post_id):
 
 
 def create_post(store, user, data):
-    core.require_dict(data)
+    data = core.require_dict(data)
     _begin(store, user, "post")
     clean = core.validate_post(data)  # only these 5 fields are ever read from the browser
+    # Buyer posts behave exactly as before. A request asking for "type": "Dealer" is honoured
+    # only when the database says this person is an approved dealer, so the badge can never
+    # be forged from the browser.
+    my_profile = store.get(f"users/{user['uid']}")
+    verified = dealer.is_verified(store, user["uid"])
+    author = _display_name(store, user, profile=my_profile)
+    role = "Dealer" if verified and str(data.get("type") or "").lower() == "dealer" else "Buyer"
+    images = dealer._clean_images(store, clean["images"], user["uid"]) if clean["images"] else []
     key = core.new_key()
     post = {
         "uid": user["uid"],  # from the checked login token, never from the request
-        "author": _display_name(store, user),
-        "type": "Buyer",
+        "author": author,
+        "type": role,
+        "verified": verified,
         "category": clean["category"],
         "product": clean["product"],
         "location": clean["location"],
@@ -59,6 +72,8 @@ def create_post(store, user, data):
         "targetPriceValue": clean["price"],
         "created": core.now_ms(),
     }
+    if images:
+        post["images"] = images
     store.set(f"posts/{key}", post)
     return {"id": key, **post}
 
@@ -78,6 +93,8 @@ def edit_post(store, user, data):
     if data.get("price") is not None:
         value = core.price(data["price"])
         changes.update(targetPriceValue=value, targetPrice=core.format_inr(value))
+    if data.get("images") is not None:
+        changes["images"] = dealer._clean_images(store, data["images"], user["uid"]) or None
     if not changes:
         raise ValidationError("Nothing to change.")
     changes["updated"] = core.now_ms()
@@ -178,6 +195,7 @@ def send_message(store, user, data, lookup=core.lookup_user):
             product = str(post.get("product", ""))[:80]
             post_author = str(post.get("author", ""))[:60]
 
+    my_profile = store.get(f"users/{me}")  # read once, reused for my display name below
     mine = store.get(f"userChats/{me}/{chat}")
     theirs = store.get(f"userChats/{to}/{chat}")
     mine = mine if isinstance(mine, dict) else {}
@@ -190,7 +208,7 @@ def send_message(store, user, data, lookup=core.lookup_user):
         or (other_email.split("@")[0] if other_email else "")
         or "GoNetwork user"
     )
-    my_name = _display_name(store, user)
+    my_name = _display_name(store, user, profile=my_profile)
 
     key, now = core.new_key(), core.now_ms()
     message = {"from": me, "text": clean["text"], "created": now}

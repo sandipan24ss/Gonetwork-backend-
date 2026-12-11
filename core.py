@@ -4,6 +4,7 @@ Settings, errors, input checking, rate limiting, the Firebase connection and
 the request guard. Nothing in here depends on FastAPI, so it is easy to test.
 Rule of thumb: the browser is never trusted. Every value is checked here.
 """
+
 import json
 import logging
 import math
@@ -24,13 +25,25 @@ DATABASE_URL = os.environ.get(
 )
 CHECK_REVOKED = os.environ.get("CHECK_REVOKED", "1") != "0"  # reject tokens of logged-out/disabled users
 MAX_BODY = 16 * 1024  # bytes; no request from our pages is ever bigger
+# The single exception: product pictures are proxied through this API, so that one path takes
+# image bytes. Everything else stays JSON-only and 16 KB.
+UPLOAD_PATH = "/api/images/upload"
+UPLOAD_MAX = 6 * 1024 * 1024  # bytes, enforced both on content-length and while reading
 IP_LIMIT = (240, 60)  # per IP, per minute (best effort: memory is per serverless instance)
 
 # Same list as the category dropdown on post.html
 CATEGORIES = [
-    "Electronics", "Mobile Phones & Accessories", "Computers & Accessories",
-    "Cars & Car Accessories", "Bikes & Bike Accessories", "Home Appliances",
-    "Furniture", "Construction Materials", "Clothing", "Agriculture", "Other",
+    "Electronics",
+    "Mobile Phones & Accessories",
+    "Computers & Accessories",
+    "Cars & Car Accessories",
+    "Bikes & Bike Accessories",
+    "Home Appliances",
+    "Furniture",
+    "Construction Materials",
+    "Clothing",
+    "Agriculture",
+    "Other",
 ]
 
 # action -> [(max requests, per how many seconds), ...] counted per user, ALL must pass
@@ -49,6 +62,9 @@ LIMITS = {
     "group": [(5, 3600), (20, 86400)],
     "join": [(30, 3600)],
     "gmessage": [(40, 60), (600, 86400)],
+    # added with the dealer system
+    "apply": [(3, 3600), (6, 86400)],  # dealer applications
+    "upload": [(30, 3600), (120, 86400)],  # product pictures sent through this API
 }
 
 # --------------------------------------------------------------------------- errors
@@ -132,10 +148,7 @@ def _clean(value, multiline):
     value = unicodedata.normalize("NFC", value).translate(_INVISIBLE)
     keep = {"\n", "\t"} if multiline else set()
     # drop control, surrogate, private-use and unassigned characters
-    value = "".join(
-        c for c in value
-        if c in keep or unicodedata.category(c) not in ("Cc", "Cs", "Co", "Cn")
-    )
+    value = "".join(c for c in value if c in keep or unicodedata.category(c) not in ("Cc", "Cs", "Co", "Cn"))
     if multiline:
         value = value.replace("\r", "")
         value = re.sub(r"[ \t]+", " ", value)
@@ -217,6 +230,27 @@ def key(value, label="Post"):
     return value
 
 
+MAX_IMAGES = 6
+
+
+def image_links(value):
+    """Product pictures: short https links to our image host. Ownership is checked in logic.py."""
+    if value in (None, ""):
+        return []
+    if not isinstance(value, list):
+        raise ValidationError("Product images must be a list.")
+    if len(value) > MAX_IMAGES:
+        raise ValidationError(f"Add at most {MAX_IMAGES} product images.")
+    out = []
+    for raw in value:
+        url = text(raw, "Image link", max_len=300)
+        if not url.startswith("https://"):
+            raise ValidationError("Image links must start with https://.")
+        if url not in out:
+            out.append(url)
+    return out
+
+
 def validate_post(data):
     data = require_dict(data)
     category = text(data.get("category"), "Category", max_len=60)
@@ -228,6 +262,7 @@ def validate_post(data):
         "location": text(data.get("location"), "Location", min_len=2, max_len=80),
         "price": price(data.get("price")),
         "details": text(data.get("details"), "Post details", min_len=10, max_len=1000, multiline=True),
+        "images": image_links(data.get("images")),
     }
 
 
@@ -264,7 +299,8 @@ def validate_group(data):
         "location": text(data.get("location"), "Location", min_len=2, max_len=80),
         "price": price(data.get("price")),
         "details": text(data.get("details"), "Details", min_len=10, max_len=1000, multiline=True),
-        "min": minimum, "max": maximum,
+        "min": minimum,
+        "max": maximum,
         "days": whole(data.get("deadlineDays", 14), "Deadline (days)", 1, 90),
     }
 
@@ -288,7 +324,29 @@ def hit(store, user_id, name, rules=None):
     """Count one request in every window of `name`. Raises RateLimited when too fast.
     Counters live in the database, so they work across serverless instances."""
     now = int(time.time())
-    for limit, window in rules or LIMITS[name]:
+    windows = list(rules or LIMITS[name])
+
+    # Fast path: one multi-path read + one multi-path write for every window at once.
+    # Same counters, same limits, same DB-backed consistency across instances - just fewer hops.
+    if BATCH_RATE_LIMIT:
+        started = {
+            window: store.get(f"rateLimits/{user_id}/{name}/{window}") for _, window in windows
+        }
+        updates = {}
+        for limit, window in windows:
+            current = started[window] if isinstance(started[window], dict) else {}
+            if now - int(current.get("start", 0) or 0) >= window:
+                current = {"start": now, "count": 0}
+            count = int(current.get("count", 0) or 0) + 1
+            if count > limit:
+                wait = max(1, window - (now - int(current.get("start", now))))
+                raise RateLimited(f"Too many requests. Please wait {wait} seconds and try again.")
+            updates[f"rateLimits/{user_id}/{name}/{window}"] = {"start": current.get("start", now), "count": count}
+        store.update(updates)
+        return
+
+    # Fallback: the original transaction-per-window path (used when transactions are unavailable).
+    for limit, window in windows:
 
         def bump(current, window=window):
             current = current if isinstance(current, dict) else {}
@@ -306,6 +364,41 @@ def hit(store, user_id, name, rules=None):
 
 
 # --------------------------------------------------------------------------- Firebase
+
+# --------------------------------------------------------------------------- token cache
+# verify_id_token(..., check_revoked=True) fetches the *user record* from Google on every call.
+# That is a whole extra internet round trip per request. We keep the same security decision, but
+# remember the answer for a short while, so a burst of actions by one person costs one lookup:
+#   * the token signature/expiry is still verified on every request (never cached blindly),
+#   * a revoked or disabled account is still rejected - at most TOKEN_TTL seconds later,
+#   * a Redis-free cache is per serverless instance; a cold start simply re-checks.
+TOKEN_TTL = max(0, int(os.environ.get("TOKEN_CACHE_SECONDS", "60")))
+# One multi-path read + one multi-path write per action instead of a transaction per window.
+# Set BATCH_RATE_LIMIT=0 to fall back to the original per-window transactions.
+BATCH_RATE_LIMIT = os.environ.get("BATCH_RATE_LIMIT", "1") != "0"
+_TOKEN_CACHE = {}
+_TOKEN_CACHE_MAX = 2000
+
+
+def _cached_verification(token, verify):
+    """Return the verified payload, calling `verify` at most once per TOKEN_TTL per token."""
+    if TOKEN_TTL <= 0:
+        return verify()
+    now = time.time()
+    hit = _TOKEN_CACHE.get(token)
+    if hit and hit[0] > now:
+        return hit[1]
+    payload = verify()
+    if len(_TOKEN_CACHE) > _TOKEN_CACHE_MAX:
+        _TOKEN_CACHE.clear()
+    _TOKEN_CACHE[token] = (now + TOKEN_TTL, payload)
+    return payload
+
+
+def forget_token(token):
+    """Drop one cached verdict (used after a logout or a disciplinary action)."""
+    _TOKEN_CACHE.pop(token, None)
+
 
 _app = None
 
@@ -358,32 +451,51 @@ class FirebaseStore:
 
     def get(self, path):
         from firebase_admin import db
+
         return self._run(lambda: db.reference(safe_path(path)).get())
 
     def set(self, path, value):
         from firebase_admin import db
+
         self._run(lambda: db.reference(safe_path(path)).set(value))
 
     def update(self, updates):
         """Several paths at once, all or nothing. A value of None deletes that path."""
         from firebase_admin import db
+
         for p in updates:
             safe_path(p)
         self._run(lambda: db.reference("/").update(updates))
 
     def delete(self, path):
         from firebase_admin import db
+
         self._run(lambda: db.reference(safe_path(path)).delete())
 
     def transaction(self, path, fn):
         from firebase_admin import db
+
         return self._run(lambda: db.reference(safe_path(path)).transaction(fn))
+
+    def count(self, path):
+        """How many records are under this path? Reads keys only (shallow), not the values.
+
+        Exact, and cheap enough to call on every dashboard refresh - unlike downloading the table.
+        """
+        from firebase_admin import db
+
+        node = self._run(lambda: db.reference(safe_path(path)).get(shallow=True))
+        return len(node) if isinstance(node, dict) else 0
 
     def recent(self, path, count):
         from firebase_admin import db
-        return self._run(
-            lambda: db.reference(safe_path(path)).order_by_child("created").limit_to_last(count).get()
-        ) or {}
+
+        return (
+            self._run(
+                lambda: db.reference(safe_path(path)).order_by_child("created").limit_to_last(count).get()
+            )
+            or {}
+        )
 
 
 _store = None
@@ -409,13 +521,21 @@ def verify_token(header):
     get_app()
     from firebase_admin import auth
 
+    token = parts[1]
+
+    def check():  # the one place the token is actually verified
+        return auth.verify_id_token(token, check_revoked=CHECK_REVOKED)
+
     try:
-        decoded = auth.verify_id_token(parts[1], check_revoked=CHECK_REVOKED)
+        # The signature and expiry are always checked; only the revoked/disabled lookup is
+        # remembered for TOKEN_TTL seconds (see _cached_verification above).
+        decoded = _cached_verification(token, check)
     except auth.RevokedIdTokenError:
         raise Unauthorized("Your session ended. Please log in again.")
     except auth.UserDisabledError:
         raise Forbidden("This account has been disabled.")
     except (auth.ExpiredIdTokenError, auth.InvalidIdTokenError, ValueError):
+        forget_token(token)
         raise Unauthorized("Your login has expired. Please log in again.")
     except auth.CertificateFetchError:
         log.exception("Could not fetch Google certificates")
@@ -430,6 +550,8 @@ def verify_token(header):
         "uid": user_id,
         "email": str(decoded.get("email") or "")[:200],
         "name": str(decoded.get("name") or "")[:100],
+        # Firebase custom claim, set only by this backend after the admin proves ADMIN_PASSWORD.
+        "admin": decoded.get("admin") is True,
     }
 
 
@@ -450,6 +572,38 @@ def lookup_user(user_id):
     if record.disabled:
         return None
     return {"name": record.display_name or "", "email": record.email or ""}
+
+
+def set_admin_claim(user_id, is_admin):
+    """Grant or take away the admin custom claim. Only dealer.py calls this, after a real check."""
+    get_app()
+    from firebase_admin import auth
+
+    try:
+        auth.set_custom_user_claims(uid(user_id), {"admin": True} if is_admin else None)
+    except ApiError:
+        raise
+    except Exception:
+        log.exception("Could not change the admin claim")
+        raise ServiceUnavailable("Service is busy. Please try again in a moment.")
+
+
+def disable_account(user_id):
+    """Disable a login. Reversible from Firebase Auth, and it keeps the audit trail intact."""
+    get_app()
+    from firebase_admin import auth
+
+    try:
+        auth.update_user(uid(user_id), disabled=True)
+        auth.revoke_refresh_tokens(uid(user_id))
+    except auth.UserNotFoundError:
+        return False
+    except ApiError:
+        raise
+    except Exception:
+        log.exception("Could not disable the account")
+        raise ServiceUnavailable("Service is busy. Please try again in a moment.")
+    return True
 
 
 def set_display_name(user_id, name):
@@ -525,11 +679,11 @@ class Guard:
 
         try:
             if api:
-                early = self._precheck(scope)
+                early, limit = self._precheck(scope)
                 if early:
                     await self._reply(send_wrapped, early[0], early[1], rid)
                     return
-                receive = self._limited(receive)
+                receive = self._limited(receive, limit)
             await self.app(scope, receive, send_wrapped)
         except Exception:
             log.exception("Unhandled error (request %s)", rid)
@@ -538,24 +692,35 @@ class Guard:
                 await self._reply(send_wrapped, 500, msg, rid)
 
     def _precheck(self, scope):
+        """Refuse bad requests before any code runs. Returns (error or None, body limit)."""
         headers = dict(scope.get("headers") or [])
         if self._ip_throttled(scope):
-            return 429, "Too many requests. Please slow down."
-        if scope["method"] == "POST":
-            ctype = headers.get(b"content-type", b"").split(b";")[0].strip().lower()
+            return (429, "Too many requests. Please slow down."), MAX_BODY
+        if scope["method"] != "POST":
+            return None, MAX_BODY
+
+        ctype = headers.get(b"content-type", b"").split(b";")[0].strip().lower()
+        if scope.get("path") == UPLOAD_PATH:
+            # pictures only, and a bigger cap that applies to this path alone
+            if not ctype.startswith(b"image/"):
+                return (415, "Send a picture."), UPLOAD_MAX
+            limit = UPLOAD_MAX
+        else:
             if ctype != b"application/json":
-                return 415, "Send JSON."
-            length = headers.get(b"content-length")
-            if length is not None:
-                if not length.isdigit():
-                    return 400, "Invalid request."
-                if int(length) > MAX_BODY:
-                    return 413, "Request is too large."
-        return None
+                return (415, "Send JSON."), MAX_BODY
+            limit = MAX_BODY
+
+        length = headers.get(b"content-length")
+        if length is not None:
+            if not length.isdigit():
+                return (400, "Invalid request."), limit
+            if int(length) > limit:
+                return (413, "Request is too large."), limit
+        return None, limit
 
     @staticmethod
-    def _limited(receive):
-        """Stops reading when a body (e.g. chunked, or a lying content-length) passes MAX_BODY."""
+    def _limited(receive, limit=MAX_BODY):
+        """Stops reading when a body (e.g. chunked, or a lying content-length) passes `limit`."""
         total = 0
 
         async def inner():
@@ -563,7 +728,7 @@ class Guard:
             message = await receive()
             if message["type"] == "http.request":
                 total += len(message.get("body", b""))
-                if total > MAX_BODY:
+                if total > limit:
                     return {"type": "http.request", "body": b"", "more_body": False}
             return message
 
