@@ -679,6 +679,14 @@ def set_display_name(user_id, name):
     forget_user(user_id)  # the token's name claim is stale now; re-read it on the next request
 
 
+class _BodyTooLarge(Exception):
+    """Raised while reading a request body that passed the size cap mid-stream.
+
+    Internal: it never leaves this module, and it carries no message, so nothing internal can
+    leak to a client. The Guard turns it into a plain 413.
+    """
+
+
 # --------------------------------------------------------------------------- request guard
 
 _API_HEADERS = [
@@ -749,8 +757,13 @@ class Guard:
                 if early:
                     await self._reply(send_wrapped, early[0], early[1], rid)
                     return
-                receive = self._limited(receive, limit)
+                receive = self._limited(receive, limit, _BodyTooLarge)
             await self.app(scope, receive, send_wrapped)
+        except _BodyTooLarge:
+            # the client streamed more than the cap allows (a lying content-length, or no length
+            # at all): answer honestly instead of letting the route see an empty body
+            if not started:
+                await self._reply(send_wrapped, 413, "Request is too large.", rid)
         except Exception:
             log.exception("Unhandled error (request %s)", rid)
             if not started:
@@ -785,16 +798,28 @@ class Guard:
         return None, limit
 
     @staticmethod
-    def _limited(receive, limit=MAX_BODY):
-        """Stops reading when a body (e.g. chunked, or a lying content-length) passes `limit`."""
+    def _limited(receive, limit=MAX_BODY, on_overflow=None):
+        """Stops reading when a body (chunked, or one whose content-length lied) passes `limit`.
+
+        The first chunk that crosses the cap is refused outright instead of being swallowed: the
+        earlier version handed the route an empty body, so the caller saw "Invalid request."
+        instead of the honest "Request is too large.". Nothing over the cap ever reaches a handler
+        either way - this only changes which error the client is told.
+        """
         total = 0
+        refused = False
 
         async def inner():
-            nonlocal total
+            nonlocal total, refused
+            if refused:  # already refused: keep the stream closed without buffering more
+                return {"type": "http.request", "body": b"", "more_body": False}
             message = await receive()
             if message["type"] == "http.request":
                 total += len(message.get("body", b""))
                 if total > limit:
+                    refused = True
+                    if on_overflow is not None:
+                        raise on_overflow
                     return {"type": "http.request", "body": b"", "more_body": False}
             return message
 

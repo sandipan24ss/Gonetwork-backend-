@@ -626,7 +626,9 @@ def test_graph_of_routes_is_additive(monkeypatch, tmp_path):
     assert "/api/post/create" in main.ROUTES  # untouched
     assert "/api/dealer/apply" in main.ROUTES
     assert "/api/admin/stats" in main.ROUTES
-    assert len(main.ROUTES) == 15 + 17  # the picture upload is registered separately
+    # 15 original + 17 with the dealer/admin dashboard + 1 one-off membership-index backfill
+    # (the picture upload is registered separately)
+    assert len(main.ROUTES) == 15 + 17 + 1
     paths = {r.path for r in main.app.routes}
     assert "/api/images/upload" in paths
 
@@ -806,7 +808,8 @@ def test_every_admin_route_is_guarded_before_its_handler(monkeypatch):
     )
     client = TestClient(main.app, raise_server_exceptions=False)
     admin_paths = [p for p in main.ROUTES if p.startswith("/api/admin/")]
-    assert len(admin_paths) == 11
+    # 11 original + /api/admin/rebuild-group-index (one-off membership-index backfill)
+    assert len(admin_paths) == 12
     for path in admin_paths:
         out = client.post(path, json={}, headers={"Authorization": "Bearer token"})
         assert out.status_code == 403, f"{path} answered {out.status_code}"
@@ -1136,3 +1139,51 @@ def test_disabling_an_account_drops_its_cached_verdict(monkeypatch):
     core._cached_verification("bad-actor", lambda: {"uid": "plainUid777", "exp": 9999999999})
     core.disable_account("plainUid777")
     assert core._TOKEN_CACHE == {}
+
+
+# ---------------- membership-index backfill ----------------
+
+def test_rebuild_group_index_is_admin_only():
+    import dealer
+
+    class Store:
+        def get(self, path):
+            raise AssertionError("a plain user must be refused before any read")
+
+        def update(self, _):
+            raise AssertionError("a plain user must not write")
+
+        def count(self, _):
+            return 0
+
+    with pytest.raises(core.Forbidden):
+        dealer.admin_rebuild_group_index(Store(), {"uid": "plainUid777", "admin": False}, {})
+
+
+def test_rebuild_group_index_fills_from_existing_memberships():
+    import dealer
+    from test_backend import MemoryStore
+
+    store = MemoryStore(
+        {
+            "groupMembers": {
+                "g1": {"u1": {"name": "a"}, "u2": {"name": "b"}},
+                "g2": {"u1": {"name": "a"}},
+            }
+        }
+    )
+    out = dealer.admin_rebuild_group_index(store, ADMIN, {})
+    assert out["ok"] is True and out["indexed"] == 3 and out["truncated"] is False
+    assert store.get("userGroups/u1") == {"g1": True, "g2": True}
+    assert store.get("userGroups/u2") == {"g1": True}
+
+
+def test_rebuild_group_index_is_idempotent():
+    import dealer
+    from test_backend import MemoryStore
+
+    store = MemoryStore({"groupMembers": {"g1": {"u1": {"name": "a"}}}})
+    first = dealer.admin_rebuild_group_index(store, ADMIN, {})
+    second = dealer.admin_rebuild_group_index(store, ADMIN, {})
+    assert first["indexed"] == second["indexed"] == 1
+    assert store.get("userGroups/u1") == {"g1": True}, "running twice must not change anything"

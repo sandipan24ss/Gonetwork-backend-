@@ -95,6 +95,8 @@ ROUTES = {
     "/api/admin/delete-user": dealer.admin_delete_user,
     "/api/admin/reports": dealer.admin_reports,
     "/api/admin/close-report": dealer.admin_close_report,
+    # one-off maintenance: fill the membership index from the existing memberships
+    "/api/admin/rebuild-group-index": dealer.admin_rebuild_group_index,
 }
 for path, fn in ROUTES.items():
     endpoint = _admin_endpoint(fn) if path.startswith("/api/admin/") else _endpoint(fn)

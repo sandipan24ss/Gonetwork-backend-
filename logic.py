@@ -395,6 +395,9 @@ def create_group(store, user, data):
     store.update({
         f"groupBuys/{key}": group,
         f"groupMembers/{key}/{user['uid']}": {"name": group["organizer"][:60], "joined": now},
+        # one entry per person, so the page can answer "which groups am I in?" with ONE read
+        # instead of one read per group. Nothing wrote this before, while the page read it.
+        f"userGroups/{user['uid']}/{key}": True,
     })
     return {"id": key, **group}
 
@@ -405,7 +408,7 @@ def join_group(store, user, data):
     group = _group(store, group_id)
     if group.get("status") != "open" or core.now_ms() > int(group.get("deadline") or 0):
         raise core.ApiError("This group buy is no longer open.", 409)
-    me, member_path = user["uid"], f"groupMembers/{group_id}/{user['uid']}"
+    member_path = f"groupMembers/{group_id}/{user['uid']}"
     my_name = _display_name(store, user)[:60]
     state = {}
 
@@ -431,6 +434,9 @@ def join_group(store, user, data):
     if state["full"]:
         store.delete(member_path)
         raise core.ApiError("This group buy is full.", 409)
+    # the membership is confirmed only here, so the index row is written only here. Every failure
+    # path above has already removed the membership, and none of them leaves an index row behind.
+    store.set(f"userGroups/{user['uid']}/{group_id}", True)
     return {"joined": True, "memberCount": count, "ready": count >= int(group.get("minMembers") or 2)}
 
 
@@ -447,6 +453,8 @@ def leave_group(store, user, data):
         return None
 
     store.transaction(f"groupMembers/{group_id}/{user['uid']}", release)
+    if state["was"]:
+        store.delete(f"userGroups/{user['uid']}/{group_id}")  # keep the index truthful
     count = group.get("memberCount") or 0
     if state["was"]:
         count = store.transaction(

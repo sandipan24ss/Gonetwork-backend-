@@ -548,7 +548,10 @@ def admin_applications(store, user, data):
                 "decided": row.get("decided"),
                 "note": row.get("note", ""),
                 "email": profile.get("email", "") if isinstance(profile, dict) else "",
-                "posts": _count(store.get(f"postsByUser/{uid}")) or None,
+                # There used to be a `postsByUser/{uid}` counter here. Nothing ever wrote that
+                # index, so the column was always "—". It is gone rather than maintained: a third
+                # index that can drift is worse than no number. Post totals per user are available
+                # from /api/admin/posts when an admin actually needs them.
             }
         )
     out.sort(key=lambda item: int(item.get("applied") or 0), reverse=True)
@@ -729,6 +732,45 @@ def admin_delete_user(store, user, data):
     store.update(updates)
     core.disable_account(target)
     return {"ok": True, "removedPosts": len(removed), "sampled": more}
+
+
+def admin_rebuild_group_index(store, user, data):
+    """One-off: fill `userGroups/{uid}/{groupId}` from the existing `groupMembers` rows.
+
+    The index is written on every join/leave from now on, but people who joined before that
+    change have no row, and without this they would keep falling back to one read per group.
+    Idempotent and safe to run twice: it only ever SETS a row that should already exist, and it
+    never removes one (a member who left after the backfill would be re-added only if their
+    `groupMembers` row is still there - which is exactly what the row means).
+
+    Admin only, and rate-limited like every other admin action."""
+    require_admin(user)
+    core.require_dict(data or {})
+    core.hit(store, user["uid"], "any")
+
+    members = store.get("groupMembers") or {}
+    if not isinstance(members, dict):
+        members = {}
+
+    writes = {}
+    users_seen = 0
+    for group_id, people in members.items():
+        if not isinstance(people, dict):
+            continue
+        users_seen += 1
+        for uid in people:
+            if not isinstance(uid, str) or not uid:
+                continue
+            path = f"userGroups/{uid}/{group_id}"
+            writes[path] = True
+            if len(writes) >= 4000:  # keep one serverless request bounded
+                break
+        if len(writes) >= 4000:
+            break
+
+    if writes:
+        store.update(writes)
+    return {"ok": True, "indexed": len(writes), "groupsScanned": users_seen, "truncated": len(writes) >= 4000}
 
 
 def admin_reports(store, user, data):

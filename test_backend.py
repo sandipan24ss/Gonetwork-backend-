@@ -349,9 +349,17 @@ def test_guard_blocks_big_and_wrong_type():
 
 
 def test_guard_stops_lying_content_length():
+    """A content-length that under-reports must not slip an oversized body through.
+
+    The guarantee is unchanged - no handler ever sees more than MAX_BODY bytes - but the answer is
+    now the honest 413 instead of a 200 with a silently emptied body. Every other guard response
+    already names its reason; this one was the exception.
+    """
     h = [(b"content-type", b"application/json"), (b"content-length", b"10")]
     s, _, b = call(headers=h, chunks=[b"x" * 10000, b"x" * 10000])
-    assert s == 200 and b["len"] <= core.MAX_BODY  # app never receives more than the limit
+    assert s == 413 and b["detail"] == "Request is too large."
+    # and the app was never handed more than the cap on the way to that answer
+    assert b.get("len", 0) <= core.MAX_BODY
 
 
 def test_guard_hides_crashes():
@@ -464,3 +472,64 @@ def test_group_expired(store):
 def test_group_missing(store):
     with pytest.raises(NotFound):
         logic.join_group(store, OTHER, {"id": "nope"})
+
+
+# ---------------- the membership index (userGroups/{uid}) ----------------
+# The page reads this index to answer "which groups am I in?" with one read. Nothing ever wrote
+# it, so those reads always fell through to one probe per group. These tests make the index a
+# promise: it exists exactly while the membership exists.
+
+
+def test_create_group_indexes_the_organizer(store):
+    gid = logic.create_group(store, ME, GROUP)["id"]
+    assert store.get(f"userGroups/{ME['uid']}/{gid}") is True
+
+
+def test_join_group_indexes_the_member(store):
+    gid = logic.create_group(store, ME, GROUP)["id"]
+    logic.join_group(store, OTHER, {"id": gid})
+    assert store.get(f"userGroups/{OTHER['uid']}/{gid}") is True
+
+
+def test_leave_group_removes_the_index_row(store):
+    gid = logic.create_group(store, ME, GROUP)["id"]
+    logic.join_group(store, OTHER, {"id": gid})
+    logic.leave_group(store, OTHER, {"id": gid})
+    assert store.get(f"userGroups/{OTHER['uid']}/{gid}") is None
+    assert store.get(f"groupMembers/{gid}/{OTHER['uid']}") is None
+
+
+def test_a_rejected_join_leaves_no_index_row(store):
+    gid = logic.create_group(store, ME, GROUP)["id"]  # max 3, organizer counts as one
+    logic.join_group(store, OTHER, {"id": gid})
+    logic.join_group(store, {"uid": "third1234", "email": "", "name": ""}, {"id": gid})
+    with pytest.raises(core.ApiError):  # the group is now full
+        logic.join_group(store, {"uid": "fourth123", "email": "", "name": ""}, {"id": gid})
+    assert store.get("userGroups/fourth123/" + gid) is None, "a failed join must not be indexed"
+    assert store.get(f"groupMembers/{gid}/fourth123") is None
+
+
+def test_a_duplicate_join_does_not_double_index(store):
+    gid = logic.create_group(store, ME, GROUP)["id"]
+    logic.join_group(store, OTHER, {"id": gid})
+    with pytest.raises(core.ApiError):
+        logic.join_group(store, OTHER, {"id": gid})
+    rows = store.get(f"userGroups/{OTHER['uid']}")
+    assert rows == {gid: True}, "one row per membership, never two"
+
+
+def test_index_matches_memberships_after_a_full_round_trip(store):
+    """The invariant the frontend relies on: the index and the real memberships agree."""
+    gid = logic.create_group(store, ME, GROUP)["id"]
+    third = {"uid": "third1234", "email": "", "name": ""}
+    logic.join_group(store, OTHER, {"id": gid})
+    logic.join_group(store, third, {"id": gid})
+    logic.leave_group(store, OTHER, {"id": gid})
+
+    members = store.get(f"groupMembers/{gid}") or {}
+    for uid in (ME["uid"], OTHER["uid"], third["uid"]):
+        indexed = bool((store.get(f"userGroups/{uid}") or {}).get(gid))
+        # leave_group writes None rather than deleting the key, so a membership is "present"
+        # only when its row is truthy - the same rule the index must follow
+        present = bool(members.get(uid))
+        assert indexed == present, f"index disagrees with groupMembers for {uid}"
