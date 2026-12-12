@@ -82,7 +82,6 @@ ROUTES = {
     "/api/dealer/withdraw": dealer.withdraw_application,
     "/api/dealer/me": dealer.my_dealer,
     "/api/images/rules": dealer.image_upload_rules,
-    "/api/images/confirm": dealer.confirm_upload,
     "/api/post/images": dealer.attach_images,
     "/api/admin/login": dealer.admin_login,
     "/api/admin/logout": dealer.admin_logout,
@@ -98,8 +97,15 @@ ROUTES = {
     # one-off maintenance: fill the membership index from the existing memberships
     "/api/admin/rebuild-group-index": dealer.admin_rebuild_group_index,
 }
+# /api/admin/login is the one admin path that must NOT be behind the admin check: it is how a
+# user obtains the claim. It verifies ADMIN_EMAIL / ADMIN_PASSWORD itself (dealer.admin_login),
+# so wrapping it in _admin_endpoint made the claim unobtainable: a non-admin got 403 "Admins
+# only." and could never log in. Every other /api/admin/* route stays admin-only.
+PUBLIC_ADMIN_ROUTES = ("/api/admin/login",)
+
 for path, fn in ROUTES.items():
-    endpoint = _admin_endpoint(fn) if path.startswith("/api/admin/") else _endpoint(fn)
+    guarded = path.startswith("/api/admin/") and path not in PUBLIC_ADMIN_ROUTES
+    endpoint = _admin_endpoint(fn) if guarded else _endpoint(fn)
     app.add_api_route(path, endpoint, methods=["POST"])
 
 
@@ -153,5 +159,8 @@ async def http_error(request, exc):
 
 # Local development only: also serve the HTML pages so pages and API share one address.
 # (On Vercel the public/ folder is served by Vercel itself.)
-if not os.environ.get("VERCEL"):
-    app.mount("/", StaticFiles(directory=os.path.join(os.path.dirname(os.path.abspath(__file__)), "public"), html=True), name="site")
+# Only mount it when the folder is really there: importing main locally (tests, a REPL) must not
+# raise RuntimeError just because there is no public/ next to this file.
+_PUBLIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "public")
+if not os.environ.get("VERCEL") and os.path.isdir(_PUBLIC_DIR):
+    app.mount("/", StaticFiles(directory=_PUBLIC_DIR, html=True), name="site")

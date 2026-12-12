@@ -14,8 +14,8 @@ Security rules, in the same spirit as core.py: the browser is never trusted.
   * The dealer check reads dealers/{uid}.verified from the database, not from the request.
   * A dealer application waits for approval; every publish path asks verify_allowed() first.
   * ADMIN_EMAIL, ADMIN_PASSWORD and IMGBB_API_KEY are read from the environment only. They are
-    never returned, logged or written to the database. Image bytes go straight from the browser
-    to ImgBB; this server signs the upload with a key that never leaves it.
+    never returned, logged or written to the database. Pictures are proxied THROUGH this API:
+    the browser POSTs the bytes to /api/images/upload, never to ImgBB, and the key stays here.
 """
 
 import hashlib
@@ -190,7 +190,9 @@ def apply_dealer(store, user, data):
         "created": current.get("created") or now,
         "applied": now,
     }
-    store.update({f"dealers/{uid}": row, f"users/{uid}/role": "dealer", f"users/{uid}/updated": now})
+    # No role change here: applying does not make anyone a dealer. admin_decide_dealer sets
+    # users/{uid}/role on approval, which is the only place a role is granted.
+    store.update({f"dealers/{uid}": row, f"users/{uid}/updated": now})
     return {"status": "pending", "applied": now}
 
 
@@ -248,21 +250,6 @@ def _display_name(store, user):
 
 
 # --------------------------------------------------------------------------- images
-
-
-def image_rules(store, user, data):
-    """What the picker is allowed to offer: type, size and the count limit.
-
-    Deliberately returns no endpoint and no key: the browser never sees ImgBB at all.
-    """
-    core.require_dict(data or {})
-    core.hit(store, user["uid"], "any")
-    return {
-        "max_bytes": IMG_MAX_BYTES,
-        "max_images": IMG_UPLOAD_LIMIT,
-        "accept": "image/jpeg,image/png,image/webp,image/gif",
-        "configured": bool(_env("IMGBB_API_KEY")),
-    }
 
 
 def sniff_image(body):
@@ -366,17 +353,6 @@ def _is_imgbb_url(url):
         return False
     host = url.split("//", 1)[1].split("/", 1)[0].lower()
     return any(host == h or host.endswith("." + h) for h in IMG_HOSTS)
-
-
-def confirm_upload(store, user, data):
-    """The page reports the URL ImgBB returned; we check it and remember it as this user's."""
-    data = core.require_dict(data)
-    core.hit(store, user["uid"], "any")
-    url = core.text(data.get("url"), "Image link", max_len=300)
-    if not _is_imgbb_url(url):
-        raise ValidationError("Product images must be uploaded through GoNetwork.")
-    register_upload(store, user, url)
-    return {"ok": True, "url": url}
 
 
 def attach_images(store, user, data):

@@ -42,8 +42,13 @@ class MemoryStore:
             self.delete(p) if v is None else self.set(p, v)
 
     def transaction(self, path, fn):
+        # a real RTDB transaction returns the value it stored, and a None result DELETES the
+        # path (that is how a toggle removes an interest); mirror both faithfully.
         v = fn(self.get(path))
-        self.set(path, v)
+        if v is None:
+            self.delete(path)
+        else:
+            self.set(path, v)
         return v
 
     def recent(self, path, count):
@@ -139,10 +144,17 @@ def test_post_not_dict():
 
 # ---------------- posts
 def test_create_post_sets_server_fields(store):
-    r = logic.create_post(store, ME, {**GOOD_POST, "uid": "evil", "type": "Dealer", "created": 1, "interests": {"a": 1}})
+    # Asking for a dealer listing without approval is refused with the reason (it used to be
+    # silently downgraded to a Buyer post, which hid why the person could not sell).
+    with pytest.raises(core.ApiError) as refused:
+        logic.create_post(store, ME, {**GOOD_POST, "type": "Dealer"})
+    assert refused.value.status == 403
+    # the requested type is still never trusted: everything else below is set by the server
+    r = logic.create_post(store, ME, {**GOOD_POST, "uid": "evil", "created": 1, "interests": {"a": 1}})
     p = store.get(f"posts/{r['id']}")
     assert p["uid"] == ME["uid"] and p["type"] == "Buyer" and p["created"] > 1000 and "interests" not in p
     assert p["targetPrice"] == "₹55,000" and p["author"] == "me"
+    assert p["verified"] is False
 
 
 def test_post_rate_limit(store):

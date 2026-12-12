@@ -20,7 +20,7 @@ import core
 import dealer
 import logic
 from core import Forbidden, NotFound, RateLimited, ServiceUnavailable, Unauthorized, ValidationError
-from test_backend import OTHER, MemoryStore
+from test_backend import GOOD_POST as _POST, GROUP, OTHER, MemoryStore
 
 ME = {"uid": "meUid123", "email": "me@x.com", "name": ""}
 ADMIN = {"uid": "adminUid999", "email": "boss@g.network", "name": "Boss", "admin": True}
@@ -86,7 +86,8 @@ def test_apply_creates_a_pending_application_and_never_verifies_by_itself():
     row = store.get("dealers/meUid123")
     assert row["status"] == "pending"
     assert row["verified"] is False
-    assert store.get("users/meUid123/role") == "dealer"
+    # applying must NOT grant the role: only an approval does (admin_decide_dealer)
+    assert store.get("users/meUid123/role") is None
     # a pending dealer still cannot publish
     assert dealer.publish_blocker(store, "meUid123") == "Your dealer application is still being reviewed."
 
@@ -168,10 +169,12 @@ def test_buyer_post_is_unchanged_and_never_verified():
 
 
 def test_a_browser_cannot_forge_the_dealer_type():
+    """A dealer listing without approval is refused with the real reason - never silently a Buyer."""
     store = MemoryStore()
-    out = logic.create_post(store, ME, {**GOOD_POST, "type": "Dealer"})
-    assert out["type"] == "Buyer", "the requested type is ignored without an approved dealer row"
-    assert out["verified"] is False
+    with pytest.raises(Forbidden) as refused:
+        logic.create_post(store, ME, {**GOOD_POST, "type": "Dealer"})
+    assert str(refused.value.message) == "Apply as a dealer before posting product listings."
+    assert store.get("posts") is None, "a refused listing writes nothing"
 
 
 def test_approved_dealer_gets_the_listing_type_and_badge():
@@ -330,11 +333,16 @@ def test_the_rules_endpoint_never_reveals_the_key(monkeypatch):
 
 
 def test_only_imgbb_links_are_accepted():
+    """Only ImgBB links can be attached - and only ones THIS user uploaded. There is no endpoint
+    that lets a user register an arbitrary URL any more (dealer.confirm_upload was removed)."""
     store = MemoryStore()
     register(store, IMG)
+    out = logic.create_post(store, ME, {**GOOD_POST, "images": [IMG]})
+    assert out["images"] == [IMG]
     for bad in ("https://evil.example/x.png", "http://i.ibb.co/abc/x.png", "javascript:alert(1)"):
         with pytest.raises(ValidationError):
-            dealer.confirm_upload(store, ME, {"url": bad})
+            logic.create_post(store, ME, {**GOOD_POST, "images": [bad]})
+    assert not hasattr(dealer, "confirm_upload"), "the URL-registration endpoint must not exist"
 
 
 def test_an_image_you_did_not_upload_cannot_be_attached():
@@ -626,9 +634,10 @@ def test_graph_of_routes_is_additive(monkeypatch, tmp_path):
     assert "/api/post/create" in main.ROUTES  # untouched
     assert "/api/dealer/apply" in main.ROUTES
     assert "/api/admin/stats" in main.ROUTES
-    # 15 original + 17 with the dealer/admin dashboard + 1 one-off membership-index backfill
-    # (the picture upload is registered separately)
-    assert len(main.ROUTES) == 15 + 17 + 1
+    # 15 original + 16 dealer/admin dashboard + 1 one-off membership-index backfill
+    # (the picture upload is registered separately). /api/images/confirm removed: 33 -> 32.
+    assert len(main.ROUTES) == 15 + 16 + 1
+    assert "/api/images/confirm" not in main.ROUTES, "the URL-registration route must be gone"
     paths = {r.path for r in main.app.routes}
     assert "/api/images/upload" in paths
 
@@ -694,6 +703,238 @@ def test_the_body_reader_stops_at_the_limit_that_matches_the_path():
     # 413 for the request, and the route never sees the rest of the body
     assert asyncio.run(run(core.MAX_BODY)) == 16000
     assert asyncio.run(run(core.UPLOAD_MAX)) == 40000, "a picture path reads the whole body"
+
+
+# --------------------------------------------------------------------------- review fixes
+
+
+def _rules():
+    import json
+    from pathlib import Path
+
+    return json.loads(Path(__file__).with_name("firebase-database.rules.json").read_text())
+
+
+def test_the_rules_file_is_valid_and_lets_a_user_read_their_own_group_index():
+    """The backend writes userGroups/{uid}/{groupId} and group-buys.js reads userGroups/{uid};
+    without this node in the rules that read is denied."""
+    data = _rules()
+    node = data["rules"]["userGroups"]
+    assert node["$uid"][".read"] == "auth != null && auth.uid == $uid"
+    assert node["$uid"][".write"] is False, "the browser may read its index, never write it"
+    assert data["rules"][".read"] is False and data["rules"][".write"] is False
+
+
+def test_a_verified_dealers_buyer_post_is_not_marked_verified():
+    """The badge belongs to dealer listings; a verified dealer's BUYER post must not wear it."""
+    store = MemoryStore()
+    apply(store)
+    store.update({"dealers/meUid123/status": "approved", "dealers/meUid123/verified": True})
+    buyer_post = logic.create_post(store, ME, {**GOOD_POST, "type": "Buyer"})
+    assert buyer_post["type"] == "Buyer"
+    assert buyer_post["verified"] is False, "utils.isVerifiedDealer would draw a dealer badge"
+    dealer_post = logic.create_post(store, ME, {**GOOD_POST, "type": "Dealer"})
+    assert dealer_post["type"] == "Dealer" and dealer_post["verified"] is True
+
+
+def test_applying_does_not_grant_the_role_but_approval_does():
+    store = MemoryStore()
+    apply(store)
+    assert store.get("users/meUid123/role") is None
+    dealer.admin_decide_dealer(store, ADMIN, {"uid": "meUid123", "decision": "approve"})
+    assert store.get("users/meUid123/role") == "dealer"
+
+
+def test_closing_a_closed_group_keeps_the_first_closing_time():
+    store = MemoryStore()
+    gid = logic.create_group(store, ME, GROUP)["id"]
+    assert logic.close_group(store, ME, {"id": gid}) == {"ok": True}
+    first = store.get(f"groupBuys/{gid}/closed")
+    assert first
+    time.sleep(0.01)
+    assert logic.close_group(store, ME, {"id": gid}) == {"ok": True}
+    assert store.get(f"groupBuys/{gid}/closed") == first, "a second close must not overwrite it"
+    assert store.get(f"groupBuys/{gid}/status") == "closed"
+
+
+def test_deleting_a_post_closes_its_open_reports():
+    store = MemoryStore()
+    pid = logic.create_post(store, ME, GOOD_POST)["id"]
+    logic.report_post(store, OTHER, {"id": pid, "reason": "This looks like a scam listing."})
+    assert store.get(f"moderationReports/{pid}_otherUid456")["status"] == "open"
+    logic.delete_post(store, ME, {"id": pid})
+    assert store.get(f"moderationReports/{pid}_otherUid456")["status"] == "closed"
+    assert dealer.admin_reports(store, ADMIN, {})["reports"] == [], "no orphan left in the queue"
+
+
+def test_the_interest_toggle_is_one_atomic_step():
+    """A double tap cannot leave a stale state: each tap is decided inside a transaction."""
+    store = MemoryStore()
+    pid = logic.create_post(store, ME, GOOD_POST)["id"]
+    path = f"posts/{pid}/interests/{OTHER['uid']}"
+    seen = []
+    original = store.transaction
+
+    def recording(p, fn):
+        if p.startswith("posts/"):  # rate limiting also uses transactions; only the toggle matters
+            seen.append(p)
+        return original(p, fn)
+
+    store.transaction = recording
+    assert logic.toggle_interest(store, OTHER, {"id": pid})["interested"] is True
+    assert logic.toggle_interest(store, OTHER, {"id": pid})["interested"] is False
+    assert seen == [path, path], "the toggle is decided by the transaction, not by a prior read"
+    assert not (store.get(f"posts/{pid}/interests") or {}), "the toggle left no interest behind"
+
+
+def _open_group(store, max_members=None):
+    """An open group listing with only the organizer in it (owner row + memberCount 1)."""
+    body = dict(GROUP) if max_members is None else {**GROUP, "maxMembers": max_members}
+    return logic.create_group(store, ME, body)["id"]
+
+
+class StaleReadStore(MemoryStore):
+    """Two requests from one person, modelled honestly.
+
+    A plain `get` is a possibly-stale read - what a "have I already joined?" check outside a
+    transaction would see when the other request has not committed yet. A `transaction` always
+    reads the committed value, exactly as RTDB's server-side read-modify-write does.
+    """
+
+    def __init__(self, stale_path):
+        super().__init__()
+        self.stale_path = stale_path
+
+    def get(self, path):
+        return None if path == self.stale_path else super().get(path)
+
+    def transaction(self, path, fn):
+        fresh = MemoryStore.get(self, path)  # the committed value, not the stale read
+        value = fn(fresh)
+        if value is None:
+            MemoryStore.delete(self, path)
+        else:
+            MemoryStore.set(self, path, value)
+        return value
+
+
+def test_two_simultaneous_joins_from_one_user_take_only_one_seat():
+    """The regression this fixes: a read-then-write "already joined?" check.
+
+    Both requests pass the stale read before either commits, so the membership has to be claimed by
+    the transaction that writes the row. Nothing may be decided from the plain read.
+    """
+    store = StaleReadStore(stale_path="")  # the real path is only known once the group exists
+    gid = _open_group(store)
+    store.stale_path = f"groupMembers/{gid}/{OTHER['uid']}"
+    assert store.get(store.stale_path) is None, "the stale read sees nothing: both requests pass"
+
+    first = logic.join_group(store, OTHER, {"id": gid})
+    assert first["memberCount"] == 2
+
+    with pytest.raises(core.ApiError) as refused:
+        logic.join_group(store, OTHER, {"id": gid})
+    assert refused.value.status == 409
+    assert str(refused.value.message) == "You have already joined this group buy."
+    assert MemoryStore.get(store, f"groupBuys/{gid}/memberCount") == 2, "no second seat"
+    assert len(MemoryStore.get(store, f"groupMembers/{gid}")) == 2, "two people, two rows"
+
+
+def test_a_full_group_leaves_no_member_row_and_no_index_row():
+    store = MemoryStore()
+    gid = _open_group(store, max_members=2)  # organizer + one more
+    logic.join_group(store, OTHER, {"id": gid})  # the group is now full
+    before = store.get(f"groupBuys/{gid}/memberCount")
+    assert before == 2
+
+    with pytest.raises(core.ApiError) as refused:
+        logic.join_group(store, {"uid": "fourth123", "email": "", "name": ""}, {"id": gid})
+    assert refused.value.status == 409
+    assert "full" in str(refused.value.message).lower()
+    assert store.get(f"groupMembers/{gid}/fourth123") is None
+    assert store.get("userGroups/fourth123/" + gid) is None
+    assert store.get(f"groupBuys/{gid}/memberCount") == before
+
+
+def test_a_failed_seat_gives_the_claimed_membership_back():
+    """If the memberCount transaction raises, the claim made just before it must be undone."""
+    store = MemoryStore()
+    gid = _open_group(store)
+    original_transaction = store.transaction
+    removed = []
+
+    def failing_transaction(path, fn):
+        if path.endswith("/memberCount"):
+            raise RuntimeError("database refused")
+        return original_transaction(path, fn)
+
+    original_delete = store.delete
+
+    def recording_delete(path):
+        removed.append(path)
+        return original_delete(path)
+
+    store.transaction = failing_transaction
+    store.delete = recording_delete
+
+    with pytest.raises(RuntimeError):
+        logic.join_group(store, OTHER, {"id": gid})
+    assert f"groupMembers/{gid}/{OTHER['uid']}" in removed, "the claim is deleted, not forgotten"
+    assert store.get(f"groupMembers/{gid}/{OTHER['uid']}") is None
+    assert store.get(f"groupBuys/{gid}/memberCount") == 1, "no seat was ever taken"
+
+
+def test_a_failed_index_write_gives_the_seat_and_the_membership_back():
+    store = MemoryStore()
+    gid = _open_group(store)
+    before = store.get(f"groupBuys/{gid}/memberCount")
+    original_set = store.set
+
+    def failing_set(path, value):
+        if path.startswith("userGroups/"):
+            raise RuntimeError("database refused")
+        return original_set(path, value)
+
+    store.set = failing_set
+    with pytest.raises(RuntimeError):
+        logic.join_group(store, OTHER, {"id": gid})
+    assert store.get(f"groupBuys/{gid}/memberCount") == before, "the seat is given back"
+    assert store.get(f"groupMembers/{gid}/{OTHER['uid']}") is None
+
+
+def test_a_normal_join_and_leave_restore_the_member_count():
+    store = MemoryStore()
+    gid = _open_group(store)
+    before = store.get(f"groupBuys/{gid}/memberCount")
+
+    out = logic.join_group(store, OTHER, {"id": gid})
+    assert out == {"joined": True, "memberCount": before + 1, "ready": True}
+    assert store.get(f"groupMembers/{gid}/{OTHER['uid']}") is not None
+    assert store.get(f"userGroups/{OTHER['uid']}/{gid}") is True
+
+    logic.leave_group(store, OTHER, {"id": gid})
+    assert store.get(f"groupBuys/{gid}/memberCount") == before
+    assert store.get(f"groupMembers/{gid}/{OTHER['uid']}") is None
+    assert store.get(f"userGroups/{OTHER['uid']}/{gid}") is None
+
+
+def test_duplicate_image_helpers_are_gone():
+    """image_rules was a copy of image_upload_rules; one of them had to go."""
+    assert not hasattr(dealer, "image_rules")
+    out = dealer.image_upload_rules(MemoryStore(), ME, {})
+    assert out["max_images"] == dealer.IMG_UPLOAD_LIMIT
+    assert "the browser POSTs the bytes to /api/images/upload" in (dealer.__doc__ or "")
+
+
+def test_main_imports_without_a_public_directory(monkeypatch):
+    """No public/ next to main.py must not raise; the static mount is simply skipped."""
+    import importlib
+
+    monkeypatch.delenv("VERCEL", raising=False)
+    import main
+
+    assert importlib.reload(main) is not None
+    assert not any(getattr(r, "name", "") == "site" for r in main.app.routes)
 
 
 # --------------------------------------------------------------------------- through the real app
@@ -795,6 +1036,122 @@ def test_dashboard_reads_are_bounded(monkeypatch):
     assert all(count == dealer.POST_SAMPLE for path, count in seen if path == "posts")
 
 
+def _client_as(monkeypatch, user):
+    """A TestClient whose login is `user`, with the store faked. No Firebase involved."""
+    TestClient = pytest.importorskip("fastapi.testclient").TestClient
+    monkeypatch.setenv("VERCEL", "1")  # as the other route tests do
+    import main
+
+    store = MemoryStore()
+    monkeypatch.setattr(core, "get_store", lambda: store)
+    # Override the dependency object the routes actually captured (main.auth_user is the key the
+    # Depends() was built from); patching the module attribute instead would not reach the routes
+    # and the real token check - which needs Firebase - would run.
+    main.app.dependency_overrides[main.auth_user] = lambda: user
+    return TestClient(main.app, raise_server_exceptions=False), store
+
+
+def test_admin_login_is_reachable_for_a_non_admin(monkeypatch, admin_env):
+    """CRITICAL: the admin login must not sit behind the admin check it exists to satisfy.
+
+    A non-admin posting the right credentials has to get 200 (the claim is granted); one wrong
+    password has to be a plain 401 - never 403 "Admins only.".
+    """
+    client, store = _client_as(monkeypatch, NOT_ADMIN)
+    try:
+        wrong = client.post(
+            "/api/admin/login",
+            json={"email": "boss@g.network", "password": "not-the-password"},
+            headers={"Authorization": "Bearer token"},
+        )
+        assert wrong.status_code == 401, wrong.text
+        assert wrong.json()["detail"] != "Admins only."
+
+        # right password, but this login is not the admin account itself: refused by that rule,
+        # never by the admin-claim wrapper.
+        not_the_account = client.post(
+            "/api/admin/login",
+            json={"email": "boss@g.network", "password": "s3cret-admin-pw"},
+            headers={"Authorization": "Bearer token"},
+        )
+        assert not_the_account.status_code == 403, not_the_account.text
+        assert not_the_account.json()["detail"] != "Admins only."
+        assert "admin account itself" in not_the_account.json()["detail"]
+
+        # the very next admin call still needs the claim, and this caller does not have it yet
+        assert client.post(
+            "/api/admin/stats", json={}, headers={"Authorization": "Bearer token"}
+        ).status_code == 403
+    finally:
+        import main
+
+        main.app.dependency_overrides.clear()
+
+
+def test_admin_login_succeeds_for_the_admin_account_that_is_not_a_claim_yet(monkeypatch, admin_env):
+    """The real flow: signed in as the admin Firebase account, no claim yet -> login grants it."""
+    admin_account = {"uid": "bossUid555", "email": "boss@g.network", "name": "Boss", "admin": False}
+    client, store = _client_as(monkeypatch, admin_account)
+    try:
+        granted = []
+        monkeypatch.setattr(core, "set_admin_claim", lambda uid, is_admin: granted.append((uid, is_admin)))
+        out = client.post(
+            "/api/admin/login",
+            json={"email": "boss@g.network", "password": "s3cret-admin-pw"},
+            headers={"Authorization": "Bearer token"},
+        )
+        assert out.status_code == 200, out.text
+        assert out.json() == {"admin": True, "claim": True}
+        assert granted == [("bossUid555", True)], "the claim is set on the real caller"
+        assert store.get("adminAudit"), "the login is audited"
+
+        # the wrapper itself is untouched: a caller without the claim still cannot use admin routes
+        assert client.post(
+            "/api/admin/stats", json={}, headers={"Authorization": "Bearer token"}
+        ).status_code == 403
+    finally:
+        import main
+
+        main.app.dependency_overrides.clear()
+
+
+def test_admin_stats_refuses_a_non_admin(monkeypatch):
+    client, store = _client_as(monkeypatch, NOT_ADMIN)
+    try:
+        out = client.post("/api/admin/stats", json={}, headers={"Authorization": "Bearer token"})
+        assert out.status_code == 403
+        assert out.json()["detail"] == "Admins only."
+    finally:
+        import main
+
+        main.app.dependency_overrides.clear()
+
+
+def test_images_confirm_is_gone(monkeypatch):
+    """POST /api/images/confirm must 404: the endpoint that registered arbitrary URLs is deleted."""
+    client, store = _client_as(monkeypatch, ME)
+    try:
+        out = client.post(
+            "/api/images/confirm", json={"url": IMG}, headers={"Authorization": "Bearer token"}
+        )
+        assert out.status_code == 404, out.text
+    finally:
+        import main
+
+        main.app.dependency_overrides.clear()
+
+
+def test_an_image_url_you_never_uploaded_cannot_be_attached():
+    """The removal above is only safe because attaching an unregistered URL is rejected."""
+    store = MemoryStore()
+    # someone else uploaded it; ME never did
+    register(store, IMG, user=OTHER)
+    with pytest.raises(ValidationError) as refused:
+        logic.create_post(store, ME, {**GOOD_POST, "images": [IMG]})
+    assert "not uploaded by you" in str(refused.value.message)
+    assert store.get("posts") is None
+
+
 def test_every_admin_route_is_guarded_before_its_handler(monkeypatch):
     """A new admin route cannot forget the claim check: main.py wraps the whole prefix."""
     TestClient = pytest.importorskip("fastapi.testclient").TestClient
@@ -808,9 +1165,13 @@ def test_every_admin_route_is_guarded_before_its_handler(monkeypatch):
     )
     client = TestClient(main.app, raise_server_exceptions=False)
     admin_paths = [p for p in main.ROUTES if p.startswith("/api/admin/")]
-    # 11 original + /api/admin/rebuild-group-index (one-off membership-index backfill)
-    assert len(admin_paths) == 12
-    for path in admin_paths:
+    # /api/admin/login is the one exception: it is how the claim is obtained, and it checks
+    # ADMIN_EMAIL / ADMIN_PASSWORD itself. Everything else under the prefix must be admin-only.
+    assert "/api/admin/login" not in [p for p in admin_paths if p not in main.PUBLIC_ADMIN_ROUTES]
+    guarded_paths = [p for p in admin_paths if p not in main.PUBLIC_ADMIN_ROUTES]
+    # 10 original + /api/admin/rebuild-group-index (login is the 12th and is not guarded here)
+    assert len(guarded_paths) == 11
+    for path in guarded_paths:
         out = client.post(path, json={}, headers={"Authorization": "Bearer token"})
         assert out.status_code == 403, f"{path} answered {out.status_code}"
         assert out.json()["detail"] == "Admins only."

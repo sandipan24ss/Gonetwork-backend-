@@ -55,15 +55,22 @@ def create_post(store, user, data):
     # be forged from the browser.
     my_profile = store.get(f"users/{user['uid']}")
     verified = dealer.is_verified(store, user["uid"])
+    wants_dealer = str(data.get("type") or "").lower() == "dealer"
+    if wants_dealer and not verified:
+        # Asked for a dealer listing without approval: say so. Silently turning it into a Buyer
+        # post hides the reason the person cannot sell, so the blocker message is raised instead.
+        dealer.verify_allowed(store, user["uid"])
     author = _display_name(store, user, profile=my_profile)
-    role = "Dealer" if verified and str(data.get("type") or "").lower() == "dealer" else "Buyer"
+    role = "Dealer" if wants_dealer and verified else "Buyer"
     images = dealer._clean_images(store, clean["images"], user["uid"]) if clean["images"] else []
     key = core.new_key()
     post = {
         "uid": user["uid"],  # from the checked login token, never from the request
         "author": author,
         "type": role,
-        "verified": verified,
+        # the badge means "this is a dealer listing by a verified dealer": a verified dealer's
+        # BUYER post must not show it.
+        "verified": bool(verified and role == "Dealer"),
         "category": clean["category"],
         "product": clean["product"],
         "location": clean["location"],
@@ -125,7 +132,29 @@ def delete_post(store, user, data):
     if post.get("uid") != user["uid"]:
         raise Forbidden("You can only delete your own posts.")
     store.delete(f"posts/{post_id}")
+    _close_reports_for(store, post_id)
     return {"ok": True}
+
+
+def _close_reports_for(store, post_id):
+    """Close the open moderation reports aimed at a post that no longer exists.
+
+    Reports are keyed `{postId}_{uid}` (logic.report_post), so they are found by reading the
+    moderationReports keys and matching the post id - never by downloading every report row.
+    Closed, not deleted: the moderation history stays truthful about what was reported.
+    """
+    rows = store.get("moderationReports")
+    if not isinstance(rows, dict):
+        return 0
+    prefix = f"{post_id}_"
+    closed = {
+        f"moderationReports/{key}/status": "closed"
+        for key, row in rows.items()
+        if key.startswith(prefix) and isinstance(row, dict) and row.get("status") == "open"
+    }
+    if closed:
+        store.update(closed)
+    return len(closed)
 
 
 def toggle_interest(store, user, data):
@@ -135,11 +164,16 @@ def toggle_interest(store, user, data):
     if post.get("uid") == user["uid"]:
         raise ValidationError("You can't show interest in your own post.")
     path = f"posts/{post_id}/interests/{user['uid']}"
-    interested = not store.get(path)
-    if interested:
-        store.set(path, True)
-    else:
-        store.delete(path)
+    seen = {}
+
+    def flip(current):
+        # one transaction decides "was I interested?" and writes the answer, so two taps racing
+        # each other cannot both read the same old value and leave the wrong final state.
+        seen["interested"] = not bool(current)
+        return True if seen["interested"] else None
+
+    store.transaction(path, flip)
+    interested = seen["interested"]
     interests = store.get(f"posts/{post_id}/interests")
     return {"interested": interested, "count": len(interests) if isinstance(interests, dict) else 0}
 
@@ -410,17 +444,23 @@ def join_group(store, user, data):
         raise core.ApiError("This group buy is no longer open.", 409)
     member_path = f"groupMembers/{group_id}/{user['uid']}"
     my_name = _display_name(store, user)[:60]
+    cap = int(group.get("maxMembers") or 1000)
     state = {}
 
-    def claim(current):  # atomic: the same person can't take two seats
+    # 1. CLAIM THE MEMBERSHIP FIRST, atomically. "Have I already joined?" is answered by the
+    # transaction that writes the row, never by a separate read: two simultaneous taps from the
+    # same person would both pass a read, both take a seat and both write the same row - inflating
+    # memberCount for ever, because leave_group can only give one of those seats back.
+    def claim(current):
         state["already"] = bool(current)
         return current or {"name": my_name, "joined": core.now_ms()}
 
     store.transaction(member_path, claim)
     if state["already"]:
         raise core.ApiError("You have already joined this group buy.", 409)
-    cap = int(group.get("maxMembers") or 1000)
 
+    # 2. Then take a seat. If the count cannot be read, or the group is full, the claim above is
+    # undone before the error is reported: no member row is left behind.
     def seat(current):  # atomic: the last seat can only be taken once
         current = current if isinstance(current, int) else 0
         state["full"] = current >= cap
@@ -434,9 +474,18 @@ def join_group(store, user, data):
     if state["full"]:
         store.delete(member_path)
         raise core.ApiError("This group buy is full.", 409)
-    # the membership is confirmed only here, so the index row is written only here. Every failure
-    # path above has already removed the membership, and none of them leaves an index row behind.
-    store.set(f"userGroups/{user['uid']}/{group_id}", True)
+
+    # 3. The membership is confirmed only here, so the index row is written only here. If the index
+    # write fails, the seat and the member row are both given back: the three records agree.
+    try:
+        store.set(f"userGroups/{user['uid']}/{group_id}", True)
+    except Exception:
+        store.transaction(
+            f"groupBuys/{group_id}/memberCount",
+            lambda c: max(1, (c if isinstance(c, int) else 1) - 1),
+        )
+        store.delete(member_path)
+        raise
     return {"joined": True, "memberCount": count, "ready": count >= int(group.get("minMembers") or 2)}
 
 
@@ -468,6 +517,8 @@ def close_group(store, user, data):
     group = _group(store, group_id)
     if group.get("uid") != user["uid"]:
         raise Forbidden("Only the organizer can close this group buy.")
+    if group.get("status") == "closed":
+        return {"ok": True}  # already closed: keep the original closing time, write nothing
     store.update({f"groupBuys/{group_id}/status": "closed", f"groupBuys/{group_id}/closed": core.now_ms()})
     return {"ok": True}
 
